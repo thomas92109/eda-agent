@@ -283,6 +283,11 @@ def build_server_instructions(
            "result in order.\n")
         + "A single call works as it always has.\n"
         "\n"
+        "NO SERVER OF YOUR OWN. Call these tools through this connection.\n"
+        "Never write a script that starts eda-agent as its own MCP server\n"
+        "to call tools in a loop: that server is refused. Many objects go\n"
+        "in one call's items.\n"
+        "\n"
         + ("ON A BOARD, FILTER WHERE ALTIUM CAN LOOK IT UP. An obj_ filter\n"
            "with an exact Net=, Component=, Layer= or BoundsLeft/BoundsBottom\n"
            "goes straight to its objects; any other condition (X=, Y=, Name)\n"
@@ -407,6 +412,39 @@ def _tool_params(server, name: str) -> Optional[set]:
         return None
 
 
+def _takes_any(server, name: str) -> bool:
+    """Whether ``name`` takes keyword arguments of any name."""
+    import inspect
+    fn = _tool_fn(server, name)
+    try:
+        return fn is None or any(p.kind is p.VAR_KEYWORD
+                                 for p in inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return True
+
+
+def _unknown_names(args: dict, params: set) -> list[str]:
+    """Arguments the tool takes in no spelling. The server's own check
+    drops them without a word, so a misspelt name, or a list given under
+    the wrong key, ran as if it had not been given."""
+    from . import lengths
+    bad = []
+    for key in args:
+        if key in params or not isinstance(key, str):
+            continue
+        m = lengths._SUFFIX.match(key)
+        if m and any(f"{m.group('stem')}_{s}" in params or m.group("stem") in params
+                     for s in ("mils", "mil", "mm")):
+            continue
+        bad.append(key)
+    return bad
+
+
+def _takes_line(params: set) -> str:
+    names = sorted(p for p in params if p != "items")
+    return ", ".join(names[:40]) + (", ..." if len(names) > 40 else "")
+
+
 def _whole_params(server, name: str) -> set:
     """The arguments ``name`` takes as whole numbers (``int``, optional or
     not), which a converted length reaches rounded."""
@@ -441,6 +479,10 @@ def _lengths_in(server, name: str, arguments: dict):
         bad = lengths.unknown_unit_names(args, params)
         if bad:
             raise ValueError(f"{tool} takes no {', '.join(bad)}")
+        bad = [] if _takes_any(server, tool) else _unknown_names(args, params)
+        if bad:
+            raise ValueError(f"{tool} takes no argument {', '.join(bad)}; "
+                             f"it takes {_takes_line(params)}")
         # A list given as a file is read here, so its lengths are
         # converted like the same list given inline.
         key = lengths.FILE_LISTS.get(tool)
@@ -450,8 +492,14 @@ def _lengths_in(server, name: str, arguments: dict):
             if refusal:
                 raise ValueError(refusal["error"])
             args = {**{k: v for k, v in args.items() if k != "file"}, key: listed}
-        return lengths.args_in(tool, args, unit, params,
-                               whole=_whole_params(server, tool))
+        converted = lengths.args_in(tool, args, unit, params,
+                                    whole=_whole_params(server, tool))
+        # A place Altium cannot hold wraps to the other side of the origin,
+        # and one off a board's area cannot be reached again.
+        far = lengths.out_of_reach(tool, converted, unit)
+        if far:
+            raise ValueError(far)
+        return converted
 
     if name == "tool_invoke" and isinstance(arguments.get("arguments"), dict):
         inner = str(arguments.get("name") or "")
@@ -787,6 +835,12 @@ def serve_mcp(no_dashboard: bool = False) -> int:
     # main thread's stdout intact for the MCP JSON-RPC stream.
     _install_stdio_guard()
     sys.stdout.flush()
+
+    from . import launch_guard
+    launcher = launch_guard.script_launcher()
+    if launcher:
+        print(launch_guard.refusal(launcher), file=sys.stderr, flush=True)
+        return 2
 
     setup_logging()
     logger.info("Starting EDA Agent MCP Server")

@@ -125,7 +125,10 @@ Begin
     Else If N = 'ellipse'         Then Result := eEllipse
     Else If N = 'ellipticalarc'   Then Result := eEllipticalArc
     Else If N = 'designator'      Then Result := eDesignator
-    Else If N = 'roundrectangle'  Then Result := eRoundRectangle;
+    Else If N = 'roundrectangle'  Then Result := eRoundRectangle
+    { An IEEE symbol drawn free on a sheet. Altium names its type eSymbol. }
+    Else If N = 'ieeesymbol'      Then Result := eSymbol
+    Else If N = 'symbol'          Then Result := eSymbol;
 End;
 
 { What the refusal should have said. }
@@ -138,6 +141,7 @@ Begin
             + 'eHarnessEntry, eSignalHarness, '
             + 'eCrossSheetConnector, eCompileMask, eBlanket, sch_polygon, sch_arc, '
             + 'sch_elliptical_arc, sch_ellipse, sch_bezier, bezier, ellipse, elliptical_arc, '
+            + 'eSymbol (an IEEE symbol), '
             + 'eDesignator, eRoundRectangle, eHarnessComponent, eHarnessPin, '
             + 'eHarnessWire, eHarnessSplice';
 End;
@@ -189,6 +193,15 @@ Begin
     Result := (N > 0) And ((N Mod 2) = 0);
 End;
 
+{ The fewest vertices an outline may have: a polyline is a drawn line and  }
+{ two points make one; a polygon, bezier or blanket needs three.           }
+Function SchMinVertices(Obj : ISch_GraphicalObject) : Integer;
+Begin
+    Result := 3;
+    If Obj = Nil Then Exit;
+    If Obj.ObjectId = ePolyline Then Result := 2;
+End;
+
 { Replace the whole vertex array of a polygon-family object. True when the }
 { count read back matches what was written.                                }
 Function SetSchVertices(Obj : ISch_GraphicalObject; Text : String) : Boolean;
@@ -201,11 +214,29 @@ Begin
     Ys := TStringList.Create;
     Try
         If Not ParseVertexList(Text, Xs, Ys) Then Exit;
-        If Xs.Count < 3 Then Exit;
-        Obj.VerticesCount := Xs.Count;
-        For I := 1 To Xs.Count Do
-            Obj.Vertex[I] := Point(MilsToCoordF(StrToFloatDef(Xs[I - 1], 0)),
-                                   MilsToCoordF(StrToFloatDef(Ys[I - 1], 0)));
+        If Xs.Count < SchMinVertices(Obj) Then Exit;
+        If Obj.ObjectId = eBezier Then
+        Begin
+            { A bezier is one start point and three more per curve (4, 7,   }
+            { 10). Its control points go in one by one, cleared first:      }
+            { InsertVertex then SetState_Vertex, the route scripts that     }
+            { build beziers use.                                            }
+            If ((Xs.Count - 1) Mod 3) <> 0 Then Exit;
+            Obj.ClearAllVertices;
+            For I := 1 To Xs.Count Do
+            Begin
+                Obj.InsertVertex(I);
+                Obj.SetState_Vertex(I, Point(MilsToCoordF(StrToFloatDef(Xs[I - 1], 0)),
+                                             MilsToCoordF(StrToFloatDef(Ys[I - 1], 0))));
+            End;
+        End
+        Else
+        Begin
+            Obj.VerticesCount := Xs.Count;
+            For I := 1 To Xs.Count Do
+                Obj.Vertex[I] := Point(MilsToCoordF(StrToFloatDef(Xs[I - 1], 0)),
+                                       MilsToCoordF(StrToFloatDef(Ys[I - 1], 0)));
+        End;
         Result := (Obj.VerticesCount = Xs.Count);
     Finally
         Ys.Free;
@@ -670,7 +701,8 @@ End;
 { the round rectangle, text frame and note take it, read it back and lose  }
 { it on save. LineStyle kept on the line and rectangle (and the blanket);  }
 { the text frame and note lose it, a round rectangle does not save it, an  }
-{ ellipse and a polygon have none.                                         }
+{ ellipse and a polygon have none. A polyline keeps it too: dashed, saved, }
+{ reopened, read back 1 and drawn dashed (AD 25.8.1, 2026-11-16).         }
 Function SchObjectHasTransparent(Obj : ISch_GraphicalObject) : Boolean;
 Begin
     Result := False;
@@ -684,7 +716,7 @@ Begin
     Result := False;
     If Obj = Nil Then Exit;
     Result := (Obj.ObjectId = eBlanket) Or (Obj.ObjectId = eLine)
-        Or (Obj.ObjectId = eRectangle);
+        Or (Obj.ObjectId = eRectangle) Or (Obj.ObjectId = ePolyline);
 End;
 
 { XSize and YSize, an ALLOWLIST. MEASURED on AD 25.8.1: a generic query     }
@@ -783,6 +815,55 @@ Begin
         Or (Id = eSignalHarness) Or (Id = eHarnessWire) Or (Id = eBlanket)
         Or (Id = eCompileMask) Or (Id = eImage) Or (Id = eSheetSymbol)
         Or (Id = eHarnessConnector) Or (Id = eTextFrame) Or (Id = eNote) Then
+            Result := 1;
+    End
+    Else If (PropName = 'Radius') Then
+    Begin
+        Result := 0;
+        If Obj = Nil Then Exit;
+        Id := Obj.ObjectId;
+        If (Id = eArc) Or (Id = eEllipticalArc) Or (Id = eEllipse) Then
+            Result := 1;
+    End
+    Else If (PropName = 'SecondaryRadius') Then
+    Begin
+        Result := 0;
+        If Obj = Nil Then Exit;
+        Id := Obj.ObjectId;
+        If (Id = eEllipticalArc) Or (Id = eEllipse) Then
+            Result := 1;
+    End
+    Else If (PropName = 'StartAngle') Or (PropName = 'EndAngle') Then
+    Begin
+        Result := 0;
+        If Obj = Nil Then Exit;
+        Id := Obj.ObjectId;
+        If (Id = eArc) Or (Id = eEllipticalArc) Then
+            Result := 1;
+    End
+    Else If (PropName = 'Symbol') Or (PropName = 'ScaleFactor') Then
+    Begin
+        Result := 0;
+        If Obj = Nil Then Exit;
+        Id := Obj.ObjectId;
+        If (Id = eSymbol) Then
+            Result := 1;
+    End
+    Else If (PropName = 'EmbedImage') Or (PropName = 'KeepAspect') Then
+    Begin
+        Result := 0;
+        If Obj = Nil Then Exit;
+        Id := Obj.ObjectId;
+        If (Id = eImage) Then
+            Result := 1;
+    End
+    Else If (PropName = 'StartLineShape') Or (PropName = 'EndLineShape')
+        Or (PropName = 'LineShapeSize') Then
+    Begin
+        Result := 0;
+        If Obj = Nil Then Exit;
+        Id := Obj.ObjectId;
+        If (Id = ePolyline) Then
             Result := 1;
     End;
 End;
@@ -1388,6 +1469,259 @@ Begin
     Else Result := SchGetExtra(Obj, PropName) = Value;
 End;
 
+{ SCHEMATIC SHAPE GEOMETRY (issue #384). What a drawing shape carries      }
+{ besides its Location, colours and line width: the radius and the start   }
+{ and end angles of an arc, the two radii of an elliptical arc and of an   }
+{ ellipse, whether an image is embedded and keeps its aspect, and the end  }
+{ shapes of a polyline. Without them obj_create placed an arc or an        }
+{ ellipse it could not size, so callers drew curves as straight segments.  }
+{ Each member lives on the interface of its shape only, and asked of any   }
+{ other type it halts the script, so SchMemberGate (the sch_members table) }
+{ answers first and the member is reached through a typed local, as Corner }
+{ and CornerXRadius are. On Altium 25: Lib_AddSymbolArc writes Radius and  }
+{ both angles of an arc, Gen_MirrorSchComponent writes the angles of an    }
+{ elliptical arc, and Gen_GetSchGeometry reads both radii of an elliptical }
+{ arc and an ellipse.                                                      }
+
+{ 1 Radius, 2 SecondaryRadius, 3 StartAngle or EndAngle, 4 EmbedImage or    }
+{ KeepAspect, 5 StartLineShape, EndLineShape or LineShapeSize, 0 none.      }
+Function SchShapeOwner(PropName : String) : Integer;
+Begin
+    Result := 0;
+    If PropName = 'Radius' Then Result := 1
+    Else If PropName = 'SecondaryRadius' Then Result := 2
+    Else If (PropName = 'StartAngle') Or (PropName = 'EndAngle') Then Result := 3
+    Else If (PropName = 'EmbedImage') Or (PropName = 'KeepAspect') Then Result := 4
+    Else If (PropName = 'StartLineShape') Or (PropName = 'EndLineShape')
+        Or (PropName = 'LineShapeSize') Then Result := 5
+    Else If (PropName = 'Symbol') Or (PropName = 'ScaleFactor') Then Result := 6;
+End;
+
+{ A polyline end shape by the name its Properties panel shows, or by its   }
+{ number; -1 for anything else.                                             }
+Function LineShapeOrdinal(S : String) : Integer;
+Var
+    N : String;
+Begin
+    N := Trim(S);
+    { A number first: stripping the separators below would read -1 as 1. }
+    If IsIntStr(N) Then
+    Begin
+        { StrToIntDef raises past 32 bits instead of giving the default. }
+        Result := -1;
+        If Length(N) > 2 Then Exit;
+        Result := StrToIntDef(N, -1);
+        If (Result < eLineShapeNone) Or (Result > eLineShapeSquare) Then Result := -1;
+        Exit;
+    End;
+    N := LowerCase(N);
+    N := StringReplace(N, ' ', '', -1);
+    N := StringReplace(N, '_', '', -1);
+    N := StringReplace(N, '-', '', -1);
+    If N = 'none' Then Result := eLineShapeNone
+    Else If N = 'arrow' Then Result := eLineShapeArrow
+    Else If N = 'solidarrow' Then Result := eLineShapeSolidArrow
+    Else If N = 'tail' Then Result := eLineShapeTail
+    Else If N = 'solidtail' Then Result := eLineShapeSolidTail
+    Else If N = 'circle' Then Result := eLineShapeCircle
+    Else If N = 'square' Then Result := eLineShapeSquare
+    Else Result := -1;
+End;
+
+Function LineShapeName(N : Integer) : String;
+Begin
+    If N = eLineShapeNone Then Result := 'None'
+    Else If N = eLineShapeArrow Then Result := 'Arrow'
+    Else If N = eLineShapeSolidArrow Then Result := 'Solid Arrow'
+    Else If N = eLineShapeTail Then Result := 'Tail'
+    Else If N = eLineShapeSolidTail Then Result := 'Solid Tail'
+    Else If N = eLineShapeCircle Then Result := 'Circle'
+    Else If N = eLineShapeSquare Then Result := 'Square'
+    Else Result := IntToStr(N);
+End;
+
+{ Two angles in degrees that point the same way, 0 and 360 alike. Both are }
+{ within -360 to 360 here, so the loops run at most twice.                 }
+Function SchAngleSame(A : Double; B : Double) : Boolean;
+Var
+    D : Double;
+Begin
+    D := A - B;
+    While D < 0 Do D := D + 360;
+    While D >= 360 Do D := D - 360;
+    Result := (D < 0.001) Or (D > 359.999);
+End;
+
+{ The value, empty when Obj is not a shape that carries it. Lengths in      }
+{ mils, angles in degrees, end shapes by name, LineShapeSize 0 to 3. The    }
+{ callers ask SchMemberGate first; a member is only ever reached through    }
+{ the typed local of the shape that declares it.                            }
+Function SchGetShape(Obj : ISch_GraphicalObject; PropName : String) : String;
+Var
+    ArcObj : ISch_Arc;
+    ElArcObj : ISch_EllipticalArc;
+    EllObj : ISch_Ellipse;
+    ImgObj : ISch_Image;
+    PolyObj : ISch_Polyline;
+    SymObj : ISch_Symbol;
+    Have : Boolean;
+Begin
+    Result := '';
+    Have := False;
+    If Obj = Nil Then Exit;
+    If Obj.ObjectId = eArc Then
+    Begin
+        ArcObj := Obj;
+        Have := True;
+        If PropName = 'Radius' Then Result := FloatToJsonStr(CoordToMilsF(ArcObj.Radius))
+        Else If PropName = 'StartAngle' Then Result := FloatToJsonStr(ArcObj.StartAngle)
+        Else If PropName = 'EndAngle' Then Result := FloatToJsonStr(ArcObj.EndAngle)
+        Else Have := False;
+    End
+    Else If Obj.ObjectId = eEllipticalArc Then
+    Begin
+        ElArcObj := Obj;
+        Have := True;
+        If PropName = 'Radius' Then Result := FloatToJsonStr(CoordToMilsF(ElArcObj.Radius))
+        Else If PropName = 'SecondaryRadius' Then
+            Result := FloatToJsonStr(CoordToMilsF(ElArcObj.SecondaryRadius))
+        Else If PropName = 'StartAngle' Then Result := FloatToJsonStr(ElArcObj.StartAngle)
+        Else If PropName = 'EndAngle' Then Result := FloatToJsonStr(ElArcObj.EndAngle)
+        Else Have := False;
+    End
+    Else If Obj.ObjectId = eEllipse Then
+    Begin
+        EllObj := Obj;
+        Have := True;
+        If PropName = 'Radius' Then Result := FloatToJsonStr(CoordToMilsF(EllObj.Radius))
+        Else If PropName = 'SecondaryRadius' Then
+            Result := FloatToJsonStr(CoordToMilsF(EllObj.SecondaryRadius))
+        Else Have := False;
+    End
+    Else If Obj.ObjectId = eImage Then
+    Begin
+        ImgObj := Obj;
+        Have := True;
+        If PropName = 'EmbedImage' Then Result := BoolToJsonStr(ImgObj.EmbedImage)
+        Else If PropName = 'KeepAspect' Then Result := BoolToJsonStr(ImgObj.KeepAspect)
+        Else Have := False;
+    End
+    Else If Obj.ObjectId = ePolyline Then
+    Begin
+        PolyObj := Obj;
+        Have := True;
+        If PropName = 'StartLineShape' Then Result := LineShapeName(PolyObj.StartLineShape)
+        Else If PropName = 'EndLineShape' Then Result := LineShapeName(PolyObj.EndLineShape)
+        Else If PropName = 'LineShapeSize' Then Result := IntToStr(PolyObj.LineShapeSize)
+        Else Have := False;
+    End
+    Else If Obj.ObjectId = eSymbol Then
+    Begin
+        { Read only through the IEEE symbol's own interface: asked of any  }
+        { other object these members stop the script.                      }
+        SymObj := Obj;
+        Have := True;
+        If PropName = 'Symbol' Then Result := IntToStr(SymObj.Symbol)
+        Else If PropName = 'ScaleFactor' Then Result := FloatToJsonStr(CoordToMilsF(SymObj.ScaleFactor))
+        Else Have := False;
+    End;
+    If Not Have Then NotePropertyDiag('unreadable', PropName);
+End;
+
+{ Write, then read back: True only when the shape holds the value asked    }
+{ for. A radius is a number above 0 and up to 100000 mils, an angle a      }
+{ number from -360 to 360, a switch true or false, an end shape a name or  }
+{ number LineShapeOrdinal knows, LineShapeSize 0 to 3 or smallest, small,  }
+{ medium, large. Anything else is refused before the shape is touched.     }
+Function SchSetShape(Obj : ISch_GraphicalObject; PropName : String; Value : String) : Boolean;
+Var
+    ArcObj : ISch_Arc;
+    ElArcObj : ISch_EllipticalArc;
+    EllObj : ISch_Ellipse;
+    ImgObj : ISch_Image;
+    PolyObj : ISch_Polyline;
+    Owner, N : Integer;
+    F : Double;
+    B : Boolean;
+    Got : String;
+Begin
+    Result := False;
+    { The setter has asked already; asked again here because the branches }
+    { below write the last member of a shape for any name they do not      }
+    { list, and a write is rare enough that the second look costs nothing. }
+    If SchMemberGate(Obj, PropName) <> 1 Then Exit;
+    Owner := SchShapeOwner(PropName);
+    { An IEEE symbol's picture and scale are read only. }
+    If Owner = 6 Then Exit;
+    F := 0;
+    N := 0;
+    B := False;
+    If Owner <= 3 Then
+    Begin
+        If Not IsFloatStr(Value) Then Exit;
+        F := StrToFloatDef(Trim(Value), 0);
+        If (Owner <= 2) And ((F <= 0) Or (F > 100000)) Then Exit;
+        If (Owner = 3) And ((F < -360) Or (F > 360)) Then Exit;
+    End
+    Else If Owner = 4 Then
+    Begin
+        If LowerCase(Trim(Value)) = 'true' Then B := True
+        Else If LowerCase(Trim(Value)) <> 'false' Then Exit;
+    End
+    Else If PropName = 'LineShapeSize' Then
+    Begin
+        N := SchLineWidthParam(Value);
+        If N < 0 Then Exit;
+    End
+    Else
+    Begin
+        N := LineShapeOrdinal(Value);
+        If N < 0 Then Exit;
+    End;
+
+    If Obj.ObjectId = eArc Then
+    Begin
+        ArcObj := Obj;
+        If PropName = 'Radius' Then ArcObj.Radius := MilsToCoordF(F)
+        Else If PropName = 'StartAngle' Then ArcObj.StartAngle := F
+        Else ArcObj.EndAngle := F;
+    End
+    Else If Obj.ObjectId = eEllipticalArc Then
+    Begin
+        ElArcObj := Obj;
+        If PropName = 'Radius' Then ElArcObj.Radius := MilsToCoordF(F)
+        Else If PropName = 'SecondaryRadius' Then ElArcObj.SecondaryRadius := MilsToCoordF(F)
+        Else If PropName = 'StartAngle' Then ElArcObj.StartAngle := F
+        Else ElArcObj.EndAngle := F;
+    End
+    Else If Obj.ObjectId = eEllipse Then
+    Begin
+        EllObj := Obj;
+        If PropName = 'Radius' Then EllObj.Radius := MilsToCoordF(F)
+        Else EllObj.SecondaryRadius := MilsToCoordF(F);
+    End
+    Else If Obj.ObjectId = eImage Then
+    Begin
+        ImgObj := Obj;
+        If PropName = 'EmbedImage' Then ImgObj.EmbedImage := B
+        Else ImgObj.KeepAspect := B;
+    End
+    Else If Obj.ObjectId = ePolyline Then
+    Begin
+        PolyObj := Obj;
+        If PropName = 'StartLineShape' Then PolyObj.StartLineShape := N
+        Else If PropName = 'EndLineShape' Then PolyObj.EndLineShape := N
+        Else PolyObj.LineShapeSize := N;
+    End;
+
+    Got := SchGetShape(Obj, PropName);
+    If Owner <= 2 Then Result := (Got <> '') And (Abs(StrToFloatDef(Got, -1) - F) < 0.001)
+    Else If Owner = 3 Then Result := (Got <> '') And SchAngleSame(StrToFloatDef(Got, 0), F)
+    Else If Owner = 4 Then Result := Got = BoolToJsonStr(B)
+    Else If PropName = 'LineShapeSize' Then Result := Got = IntToStr(N)
+    Else Result := LineShapeOrdinal(Got) = N;
+End;
+
 { Preflight only the known unsupported property/type pairs. Preserve the
   existing treatment of other names; do not guess a complete capability map. }
 Function UnsupportedSchProperty(Obj : ISch_GraphicalObject; SetStr : String) : String;
@@ -1425,6 +1759,7 @@ Begin
                 Or (((PropName = 'SwapIdPart') Or (PropName = 'SwapIdPin')
                     Or (PropName = 'SwapIdPair') Or (PropName = 'SwapIdPartPin'))
                     And (Obj.ObjectId <> ePin))
+                Or ((SchShapeOwner(PropName) > 0) And (SchMemberGate(Obj, PropName) <> 1))
                 Or ((SchExtraOwner(PropName) > 0) And (Not SchExtraFits(Obj, PropName))) Then
             Begin
                 Result := PropName;
@@ -1451,7 +1786,7 @@ Begin
         Or (Id = eCrossSheetConnector) Or (Id = ePin) Or (Id = eParameter)
         Or (Id = eDesignator) Or (Id = eLabel) Or (Id = eNoERC)
         Or (Id = eParameterSet) Or (Id = eProbe) Or (Id = eSheetName)
-        Or (Id = eSheetFileName);
+        Or (Id = eSheetFileName) Or (Id = eSymbol);
 End;
 
 Function GetSchComponentSubText(Obj : ISch_GraphicalObject; PropName : String) : String;
@@ -2428,7 +2763,7 @@ Var
     FrameObj : ISch_TextFrame;
     SwapPin : ISch_Pin;
     RR : ISch_RoundRectangle;
-    ArcObj : ISch_Arc;
+    ImgObj : ISch_Image;
     SymObj : ISch_SheetSymbol;
     Crn : TLocation;
     Have : Boolean;
@@ -2445,6 +2780,8 @@ Begin
     Try
         // Identity
         If Extra > 0 Then Result := SchGetExtra(Obj, PropName)
+        { Arc and ellipse radii and angles, image and polyline settings. }
+        Else If SchShapeOwner(PropName) > 0 Then Result := SchGetShape(Obj, PropName)
         Else If PropName = 'ObjectId'    Then Result := IntToStr(Obj.ObjectId)
         // Read only, on any schematic object: Altium's description and
         // identifier of it, and the compile error it carries (empty when
@@ -2487,6 +2824,14 @@ Begin
                 FrameObj := Obj;
                 Crn := FrameObj.Corner;
                 Have := True;
+            End
+            { An image spans Location to Corner, the member Gen_PlaceImage }
+            { writes.                                                       }
+            Else If Obj.ObjectId = eImage Then
+            Begin
+                ImgObj := Obj;
+                Crn := ImgObj.Corner;
+                Have := True;
             End;
             If Have Then
             Begin
@@ -2509,24 +2854,6 @@ Begin
                     Result := FloatToJsonStr(CoordToMilsF(RR.CornerXRadius))
                 Else
                     Result := FloatToJsonStr(CoordToMilsF(RR.CornerYRadius));
-            End
-            Else
-                NotePropertyDiag('unreadable', PropName);
-        End
-        { An arc's radius and angles live on ISch_Arc only: the same       }
-        { narrowing, read in mils and degrees.                             }
-        Else If (PropName = 'Radius') Or (PropName = 'StartAngle')
-            Or (PropName = 'EndAngle') Then
-        Begin
-            If Obj.ObjectId = eArc Then
-            Begin
-                ArcObj := Obj;
-                If PropName = 'Radius' Then
-                    Result := FloatToJsonStr(CoordToMilsF(ArcObj.Radius))
-                Else If PropName = 'StartAngle' Then
-                    Result := FloatToJsonStr(ArcObj.StartAngle)
-                Else
-                    Result := FloatToJsonStr(ArcObj.EndAngle);
             End
             Else
                 NotePropertyDiag('unreadable', PropName);
@@ -2697,7 +3024,16 @@ Begin
         End
         Else If (PropName = 'Filename') Or (PropName = 'FileName')
              Or (PropName = 'SheetFileName') Or (PropName = 'SheetFileName.Text') Then
-            Result := GetSheetSymbolText(Obj, 'Filename')
+        Begin
+            { An image names the picture it shows; a sheet symbol its sheet. }
+            If (Obj.ObjectId = eImage) And (PropName = 'FileName') Then
+            Begin
+                ImgObj := Obj;
+                Result := ImgObj.FileName;
+            End
+            Else
+                Result := GetSheetSymbolText(Obj, 'Filename');
+        End
         Else If PropName = 'Comment'         Then Result := GetSchComponentSubText(Obj, 'Comment')
         Else If PropName = 'Comment.Text'    Then Result := GetSchComponentSubText(Obj, 'Comment')
         Else If SchLabelPropWhich(PropName) <> '' Then
@@ -3155,6 +3491,7 @@ Var
     FrameObj : ISch_TextFrame;
     SwapPin : ISch_Pin;
     RR : ISch_RoundRectangle;
+    ImgObj : ISch_Image;
     SymObj : ISch_SheetSymbol;
     EnumVal : Integer;
     Matched : Boolean;
@@ -3188,6 +3525,10 @@ Begin
         Begin
             WroteOK := SchSetExtra(Obj, PropName, Value);
         End
+        { Arc and ellipse radii and angles, image and polyline settings,   }
+        { on the shapes that carry them; read back by SchSetShape.         }
+        Else If SchShapeOwner(PropName) > 0 Then
+            WroteOK := SchSetShape(Obj, PropName, Value)
         // Coordinates (expected in mils). `Obj.Location` returns a copy of
         // the TLocation record via the GetState_Location reader; writing
         // directly to `.X` / `.Y` on that copy is silently discarded. Read
@@ -3269,7 +3610,22 @@ Begin
                 Else
                     Crn.Y := MilsToCoordF(StrToFloatDef(Value, 0));
                 FrameObj.Corner := Crn;
-            End;
+            End
+            { The far corner of an image sets its size. }
+            Else If Obj.ObjectId = eImage Then
+            Begin
+                ImgObj := Obj;
+                Crn := ImgObj.Corner;
+                If PropName = 'Corner.X' Then
+                    Crn.X := MilsToCoordF(StrToFloatDef(Value, 0))
+                Else
+                    Crn.Y := MilsToCoordF(StrToFloatDef(Value, 0));
+                ImgObj.Corner := Crn;
+            End
+            { Any other type has no Corner: say so rather than report a    }
+            { write that was never made.                                    }
+            Else
+                Matched := False;
         End
         // A round rectangle's corner radii, decimal mils, on that type only
         // (typed local, as Corner above). Read back by the caller's query.
@@ -3425,7 +3781,18 @@ Begin
         // SetSheetSymbolText.
         Else If (PropName = 'Filename') Or (PropName = 'FileName')
              Or (PropName = 'SheetFileName') Or (PropName = 'SheetFileName.Text') Then
-            WroteOK := SetSheetSymbolText(Obj, 'Filename', Value)
+        Begin
+            { An image takes the picture file it shows (give EmbedImage    }
+            { after it to keep the picture in the sheet).                   }
+            If (Obj.ObjectId = eImage) And (PropName = 'FileName') Then
+            Begin
+                ImgObj := Obj;
+                ImgObj.FileName := Value;
+                WroteOK := (ImgObj.FileName = Value);
+            End
+            Else
+                WroteOK := SetSheetSymbolText(Obj, 'Filename', Value);
+        End
         Else If (PropName = 'Comment') Or (PropName = 'Comment.Text') Then
             SetSchComponentSubText(Obj, 'Comment', Value)
         { A placed part's designator must be visible on the schematic even
@@ -3862,6 +4229,8 @@ Begin
     Result := (U = 'LOCATION.X') Or (U = 'LOCATION.Y') Or
         (U = 'CORNER.X') Or (U = 'CORNER.Y') Or
         (U = 'CORNERXRADIUS') Or (U = 'CORNERYRADIUS') Or
+        (U = 'RADIUS') Or (U = 'SECONDARYRADIUS') Or
+        (U = 'STARTANGLE') Or (U = 'ENDANGLE') Or (U = 'LINESHAPESIZE') Or
         (U = 'WIDTH') Or (U = 'PINLENGTH') Or
         (U = 'CONNECTIONX') Or (U = 'CONNECTIONY') Or
         (U = 'XSIZE') Or (U = 'YSIZE') Or (U = 'DISTANCEFROMTOP') Or
@@ -4535,14 +4904,130 @@ Begin
     End;
 End;
 
+{ A SHEET SYSTEM PARAMETER IS NOT REMOVED.                                   }
+{                                                                             }
+{ Every sheet carries a fixed set of system parameters (Title, Author,       }
+{ Engineer, DocumentNumber, Revision, SheetNumber ...). MEASURED on AD       }
+{ 25.8.1: all of them read IsSystemParameter True and ReadOnlyState 1, and   }
+{ SchDoc.RemoveSchObject removes one all the same: a delete by Name=Engineer }
+{ answered matched 1 and the parameter was gone from the saved file. Altium  }
+{ refuses to remove one itself (Remove_Parameter raises a modal), and it     }
+{ recreates a missing one on the next load with the value *, so the delete  }
+{ only lost the value. A sheet design rule (a parameter named Rule) also    }
+{ reads IsSystemParameter True, but a rule the user added reads             }
+{ ReadOnlyState 0 and stays deletable; the system Rule placeholder reads 1. }
+{ A system parameter whose ReadOnlyState cannot be read is kept.            }
+Function SheetParamIsFixed(Param : ISch_GraphicalObject) : Boolean;
+Var
+    Par : ISch_Parameter;
+    IsSystem : Boolean;
+    RoState : Integer;
+Begin
+    Result := False;
+    If Param = Nil Then Exit;
+    Par := Param;
+    IsSystem := False;
+    Try IsSystem := Par.IsSystemParameter; Except IsSystem := False; End;
+    If Not IsSystem Then Exit;
+    RoState := 1;
+    Try RoState := Par.ReadOnlyState; Except RoState := 1; End;
+    Result := (RoState <> 0);
+End;
+
+{ Remove every parameter of the sheet itself that matches the filter,       }
+{ except the system parameters Altium keeps (SheetParamIsFixed), which are   }
+{ named in the reply instead (NoteDeleteKept).                               }
+{                                                                             }
+{ Each pass walks the sheet parameters from scratch, counts the matches it   }
+{ may remove and takes the first of them; a kept one is never picked, so the }
+{ walk steps past it. A remove is counted only when the next pass finds one  }
+{ removable match fewer: it used to be counted before anyone looked, and an  }
+{ object the remove left in place was found and counted again up to the     }
+{ guard. A remove that took nothing stops the loop and names the parameter.  }
+Procedure RemoveMatchingSheetParams(SchDoc : ISch_Document; ReducedFilter : String;
+    Var TotalMatched : Integer);
+Var
+    ParamIter : ISch_Iterator;
+    Param, FoundParam : ISch_GraphicalObject;
+    Par : ISch_Parameter;
+    Guard, Removable, LastRemovable : Integer;
+    ParamName, LastName : String;
+    Removed : Boolean;
+Begin
+    Guard := 10000;
+    LastRemovable := -1;
+    LastName := '';
+    While True Do
+    Begin
+        FoundParam := Nil;
+        Removable := 0;
+        ParamIter := SchDoc.SchIterator_Create;
+        Try
+            ParamIter.SetState_IterationDepth(eIterateFirstLevel);
+            ParamIter.AddFilter_ObjectSet(MkSet(eParameter));
+            Param := ParamIter.FirstSchObject;
+            While Param <> Nil Do
+            Begin
+                If MatchesFilter(Param, ReducedFilter) Then
+                Begin
+                    If SheetParamIsFixed(Param) Then
+                    Begin
+                        Par := Param;
+                        ParamName := '';
+                        Try ParamName := Par.Name; Except ParamName := ''; End;
+                        NoteDeleteKept(ParamName);
+                    End
+                    Else
+                    Begin
+                        Inc(Removable);
+                        If FoundParam = Nil Then FoundParam := Param;
+                    End;
+                End;
+                Param := ParamIter.NextSchObject;
+            End;
+        Finally
+            SchDoc.SchIterator_Destroy(ParamIter);
+        End;
+        { The last remove took when one removable match fewer is left. }
+        If LastRemovable >= 0 Then
+        Begin
+            If Removable < LastRemovable Then
+                Inc(TotalMatched)
+            Else
+            Begin
+                NoteDeleteFault('the parameter "' + LastName
+                    + '" stayed on the sheet after it was removed');
+                Break;
+            End;
+        End;
+        { The pass above checked the last remove, so stopping here counts it. }
+        If (FoundParam = Nil) Or (Guard <= 0) Then Break;
+        Par := FoundParam;
+        LastName := '';
+        Try LastName := Par.Name; Except LastName := ''; End;
+        LastRemovable := Removable;
+        Removed := True;
+        Try
+            SchDoc.RemoveSchObject(FoundParam);
+        Except
+            Removed := False;
+        End;
+        If Not Removed Then
+        Begin
+            NoteDeleteFault('removing the parameter "' + LastName
+                + '" raised an error');
+            Break;
+        End;
+        Dec(Guard);
+    End;
+End;
+
 Procedure DeleteParametersAnyOwner(SchDoc : ISch_Document; FilterStr : String;
     Var TotalMatched : Integer);
 Var
     OwnerDesig, ReducedFilter, CompDesig : String;
-    CompIter, ParamIter : ISch_Iterator;
+    CompIter : ISch_Iterator;
     Comp : ISch_Component;
-    Param, FoundParam : ISch_GraphicalObject;
-    Guard : Integer;
     IsLib : Boolean;
 Begin
     ReducedFilter := FilterStr;
@@ -4608,34 +5093,7 @@ Begin
     { Sheet-level (document-owned) parameters. Skipped when an owner           }
     { designator was given - that means "this component only".                }
     If OwnerDesig = '' Then
-    Begin
-        Guard := 10000;
-        While Guard > 0 Do
-        Begin
-            FoundParam := Nil;
-            ParamIter := SchDoc.SchIterator_Create;
-            Try
-                ParamIter.SetState_IterationDepth(eIterateFirstLevel);
-                ParamIter.AddFilter_ObjectSet(MkSet(eParameter));
-                Param := ParamIter.FirstSchObject;
-                While Param <> Nil Do
-                Begin
-                    If MatchesFilter(Param, ReducedFilter) Then
-                    Begin
-                        FoundParam := Param;
-                        Break;
-                    End;
-                    Param := ParamIter.NextSchObject;
-                End;
-            Finally
-                SchDoc.SchIterator_Destroy(ParamIter);
-            End;
-            If FoundParam = Nil Then Break;
-            SchDoc.RemoveSchObject(FoundParam);
-            Inc(TotalMatched);
-            Dec(Guard);
-        End;
-    End;
+        RemoveMatchingSheetParams(SchDoc, ReducedFilter, TotalMatched);
 End;
 
 {..............................................................................}
@@ -5735,10 +6193,16 @@ Begin
             Result := BuildErrorResponse(RequestId, 'NO_COMPONENT', 'No library component is selected');
             Exit;
         End;
+        { Through the library, as every lib_add_symbol_* writer adds: an    }
+        { object added to the symbol on screen with AddSchObject is in the  }
+        { data but not drawn and not found by a query until the view is     }
+        { rebuilt. The part on screen owns it unless OwnerPartId was given. }
+        If Pos('OwnerPartId=', PropsStr) = 0 Then SetOwnerPart(NewObj, Component);
         SchBeginEdit(SchLib, '');
-        Component.AddSchObject(NewObj);
-        SchRegisterObject(Component, NewObj);
-        SchEndEdit(SchLib, '');
+        AddLibSymbolPrim(SchLib, Component, NewObj);
+        SchEndEdit(SchLib, 'Edit');
+        MarkLibDirty(SchLib);
+        Try SchLib.GraphicallyInvalidate; Except End;
     End
     Else
     Begin
@@ -5765,7 +6229,11 @@ Begin
       the file and still listed as violations until the project was
       reopened. }
     If SchDoc <> Nil Then MarkDocDirtyByPath(SchDoc.DocumentName);
-    Result := BuildSuccessResponse(RequestId, '{"created":true,"object_type":"' + ObjTypeStr + '"}');
+    { What was not written: a property name the object does not take, or a }
+    { value it did not keep (an arc radius read back different). The       }
+    { object is placed either way, as before.                              }
+    Result := BuildSuccessResponse(RequestId, '{"created":true,"object_type":"'
+        + EscapeJsonString(ObjTypeStr) + '","properties":' + RenderPropertyDiagJson(0) + '}');
 End;
 
 {..............................................................................}
@@ -6917,11 +7385,16 @@ End;
 
 {..............................................................................}
 { Zoom to specific X,Y coordinates (in mils for SCH, mils for PCB)          }
-{ PCB: the view is fitted to a square of +-radius mils (default 200) round   }
-{ x,y through GraphicalView_ZoomOnRect (Altium's ConvertPicture.PAS does    }
+{ The view is fitted to a square of +-radius mils (default 200) round x,y.  }
+{ PCB: through GraphicalView_ZoomOnRect (Altium's ConvertPicture.PAS does   }
 { the same). PCB:Jump JumpToLocation10 jumped to location MARKER 10 and,    }
 { with none set, raised a modal "Location Marker 10 has not been set" that  }
 { stopped the polling loop; X and Y were never its parameters.              }
+{ SCH / SCHLIB: Sch:Zoom with Action=ZoomArea and the corners as            }
+{ Location1.x / .y and Location2.x / .y in internal units (1 mil = 10000).  }
+{ The schematic server has no Sch:ZoomToLocation (RunProcess of an unknown  }
+{ process returns without a word), and Sch:Jump with Location.x / .y does   }
+{ not move the view (measured on AD 25.8.1).                                }
 {..............................................................................}
 
 Function Gen_ZoomToXY(Params : String; RequestId : String) : String;
@@ -6973,12 +7446,13 @@ Begin
         If Board = Nil Then SchDoc := SchServer.GetCurrentSchDocument;
     End;
 
+    Cx := MilsToCoordF(StrToFloatDef(XStr, 0));
+    Cy := MilsToCoordF(StrToFloatDef(YStr, 0));
+    Rad := MilsToCoordF(StrToFloatDef(RadStr, 200));
+    If Rad <= 0 Then Rad := MilsToCoordF(200);
+
     If Board <> Nil Then
     Begin
-        Cx := MilsToCoordF(StrToFloatDef(XStr, 0));
-        Cy := MilsToCoordF(StrToFloatDef(YStr, 0));
-        Rad := MilsToCoordF(StrToFloatDef(RadStr, 200));
-        If Rad <= 0 Then Rad := MilsToCoordF(200);
         Board.GraphicalView_ZoomOnRect(Cx - Rad, Cy - Rad, Cx + Rad, Cy + Rad);
 
         Result := BuildSuccessResponse(RequestId,
@@ -6987,15 +7461,229 @@ Begin
     Else If SchDoc <> Nil Then
     Begin
         ResetParameters;
-        AddStringParameter('X', XStr);
-        AddStringParameter('Y', YStr);
-        RunProcess('Sch:ZoomToLocation');
+        AddStringParameter('Action', 'ZoomArea');
+        AddStringParameter('Location1.x', IntToStr(Cx - Rad));
+        AddStringParameter('Location1.y', IntToStr(Cy - Rad));
+        AddStringParameter('Location2.x', IntToStr(Cx + Rad));
+        AddStringParameter('Location2.y', IntToStr(Cy + Rad));
+        RunProcess('Sch:Zoom');
 
         Result := BuildSuccessResponse(RequestId,
             '{"success":true,"x":' + XStr + ',"y":' + YStr + ',"context":"schematic"}');
     End
     Else
         Result := BuildErrorResponse(RequestId, 'NO_DOCUMENT', 'No active schematic or PCB document');
+End;
+
+{..............................................................................}
+{ Zoom to a named object on the schematic sheet in front: a part by its      }
+{ designator; a net label, power port or off-sheet connector by its text; a  }
+{ port by its name; a harness connector by its type label. Names compare     }
+{ without case, as Gen_HighlightNet's do. The view is fitted round the       }
+{ object's BoundingRectangle, the box Altium draws when it is selected       }
+{ (measured on AD 25.8.1 for all six kinds), so that box fills scale % of    }
+{ the window along the side that limits it, centred. The zoom is Sch:Zoom    }
+{ Action=ZoomArea with the corners in internal units. Every match is         }
+{ listed; index picks the one the view goes to.                              }
+{..............................................................................}
+
+Function SchZoomObjectName(Obj : ISch_GraphicalObject) : String;
+Var
+    Harness : ISch_HarnessConnector;
+    TypeLabel : ISch_GraphicalObject;
+Begin
+    Result := '';
+    If Obj = Nil Then Exit;
+    If Obj.ObjectId = eSchComponent Then
+        Result := GetSchComponentSubText(Obj, 'Designator')
+    { A port names itself with Name; asking it for Text stops the script. }
+    Else If Obj.ObjectId = ePort Then
+    Begin
+        Try Result := Obj.Name; Except Result := ''; End;
+    End
+    { The name shown on a harness connector is its type label, a child   }
+    { object of its own (MoveHarnessConnector reaches it the same way).   }
+    Else If Obj.ObjectId = eHarnessConnector Then
+    Begin
+        Harness := Obj;
+        TypeLabel := Nil;
+        Try TypeLabel := Harness.HarnessConnectorType; Except TypeLabel := Nil; End;
+        If TypeLabel <> Nil Then
+        Begin
+            Try Result := TypeLabel.Text; Except Result := ''; End;
+        End;
+    End
+    Else If SchObjectHasText(Obj) Then
+    Begin
+        Try Result := Obj.Text; Except Result := ''; End;
+    End;
+End;
+
+Function SchZoomKindName(Id : Integer) : String;
+Begin
+    If Id = eSchComponent Then Result := 'part'
+    Else If Id = eNetLabel Then Result := 'net_label'
+    Else If Id = ePort Then Result := 'port'
+    Else If Id = ePowerObject Then Result := 'power_port'
+    Else If Id = eCrossSheetConnector Then Result := 'off_sheet_connector'
+    Else If Id = eHarnessConnector Then Result := 'harness_connector'
+    Else Result := 'object';
+End;
+
+Function Gen_ZoomToObject(Params : String; RequestId : String) : String;
+Var
+    NameStr, NameUpper, ScaleStr, IndexStr, FocusedKind, ObjName : String;
+    Matches, Entry, Picked : String;
+    Workspace : IWorkspace;
+    Doc : IDocument;
+    SchDoc : ISch_Document;
+    SchIter : ISch_Iterator;
+    Obj : ISch_GraphicalObject;
+    Scale : Double;
+    Want, Count, Listed : Integer;
+    X1, Y1, X2, Y2, BX1, BY1, BX2, BY2, Cx, Cy, Hw, Hh : TCoord;
+Begin
+    NameStr := Trim(ExtractJsonValue(Params, 'name'));
+    If NameStr = '' Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'MISSING_PARAMS', 'name is required: a designator, '
+            + 'net label, port, power port, off-sheet connector or harness name');
+        Exit;
+    End;
+
+    ScaleStr := Trim(ExtractJsonValue(Params, 'scale'));
+    If ScaleStr = '' Then Scale := 50
+    Else Scale := StrToFloatDef(ScaleStr, -1);
+    If (Scale <= 0) Or (Scale > 100) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_PARAMS', 'scale is the share of the window '
+            + 'the object fills, in percent: above 0 and up to 100, not "' + ScaleStr + '"');
+        Exit;
+    End;
+
+    { StrToIntDef raises past 32 bits in Altium: check the text first. }
+    IndexStr := Trim(ExtractJsonValue(Params, 'index'));
+    If IndexStr = '' Then Want := 1
+    Else If (Length(IndexStr) > 6) Or (Not IsIntStr(IndexStr)) Then Want := 0
+    Else Want := StrToIntDef(IndexStr, 0);
+    If Want < 1 Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_PARAMS',
+            'index counts the matches from 1, not "' + IndexStr + '"');
+        Exit;
+    End;
+
+    FocusedKind := '';
+    Workspace := GetWorkspace;
+    If Workspace <> Nil Then
+    Begin
+        Doc := Nil;
+        Try Doc := Workspace.DM_FocusedDocument; Except End;
+        If Doc <> Nil Then
+            Try FocusedKind := UpperCase(Doc.DM_DocumentKind); Except End;
+    End;
+    If FocusedKind <> 'SCH' Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_SCHDOC', 'zoom to a name works on a '
+            + 'schematic sheet; the document in front is "' + FocusedKind + '"');
+        Exit;
+    End;
+    SchDoc := SchServer.GetCurrentSchDocument;
+    If SchDoc = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_DOCUMENT', 'No active schematic sheet');
+        Exit;
+    End;
+
+    NameUpper := UpperCase(NameStr);
+    Count := 0;
+    Listed := 0;
+    Matches := '';
+    Picked := '';
+    SchIter := SchDoc.SchIterator_Create;
+    If SchIter <> Nil Then
+    Begin
+        Try
+            SchIter.AddFilter_ObjectSet(MkSet(eSchComponent, eNetLabel, ePort,
+                ePowerObject, eCrossSheetConnector, eHarnessConnector));
+            Obj := SchIter.FirstSchObject;
+            While Obj <> Nil Do
+            Begin
+                ObjName := SchZoomObjectName(Obj);
+                If (ObjName <> '') And (UpperCase(ObjName) = NameUpper) Then
+                Begin
+                    X1 := Obj.BoundingRectangle.X1;
+                    Y1 := Obj.BoundingRectangle.Y1;
+                    X2 := Obj.BoundingRectangle.X2;
+                    Y2 := Obj.BoundingRectangle.Y2;
+                    Count := Count + 1;
+                    Entry := '{"kind":"' + SchZoomKindName(Obj.ObjectId) + '",'
+                        + '"name":"' + EscapeJsonString(ObjName) + '",'
+                        + '"box":[' + FloatToJsonStr(CoordToMilsF(X1)) + ','
+                        + FloatToJsonStr(CoordToMilsF(Y1)) + ','
+                        + FloatToJsonStr(CoordToMilsF(X2)) + ','
+                        + FloatToJsonStr(CoordToMilsF(Y2)) + ']}';
+                    If Listed < 200 Then
+                    Begin
+                        If Matches <> '' Then Matches := Matches + ',';
+                        Matches := Matches + Entry;
+                        Listed := Listed + 1;
+                    End;
+                    If Count = Want Then
+                    Begin
+                        BX1 := X1;
+                        BY1 := Y1;
+                        BX2 := X2;
+                        BY2 := Y2;
+                        Picked := Entry;
+                    End;
+                End;
+                Obj := SchIter.NextSchObject;
+            End;
+        Finally
+            SchDoc.SchIterator_Destroy(SchIter);
+        End;
+    End;
+
+    If Count = 0 Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NOT_FOUND', 'no part, net label, port, '
+            + 'power port, off-sheet connector or harness connector on this sheet is named "'
+            + NameStr + '"');
+        Exit;
+    End;
+    If Want > Count Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_PARAMS', 'index ' + IntToStr(Want)
+            + ', but ' + IntToStr(Count) + ' object(s) on this sheet are named "' + NameStr + '"');
+        Exit;
+    End;
+
+    { The window shows at least the square fitted round the box, so the box  }
+    { fills scale % of it along the limiting side. A box with no width or    }
+    { height (a bare line) is given one mil so the zoom stays finite.        }
+    Cx := (BX1 + BX2) Div 2;
+    Cy := (BY1 + BY2) Div 2;
+    Hw := Round(Abs(BX2 - BX1) * 50 / Scale);
+    Hh := Round(Abs(BY2 - BY1) * 50 / Scale);
+    If Hw < MilsToCoordF(1) Then Hw := MilsToCoordF(1);
+    If Hh < MilsToCoordF(1) Then Hh := MilsToCoordF(1);
+    ResetParameters;
+    AddStringParameter('Action', 'ZoomArea');
+    AddStringParameter('Location1.x', IntToStr(Cx - Hw));
+    AddStringParameter('Location1.y', IntToStr(Cy - Hh));
+    AddStringParameter('Location2.x', IntToStr(Cx + Hw));
+    AddStringParameter('Location2.y', IntToStr(Cy + Hh));
+    RunProcess('Sch:Zoom');
+
+    Result := BuildSuccessResponse(RequestId, '{"success":true,"context":"schematic",'
+        + '"name":"' + EscapeJsonString(NameStr) + '",'
+        + '"scale":' + FloatToJsonStr(Scale) + ','
+        + '"index":' + IntToStr(Want) + ','
+        + '"count":' + IntToStr(Count) + ','
+        + '"zoomed_to":' + Picked + ','
+        + '"matches":[' + Matches + '],'
+        + '"listed":' + IntToStr(Listed) + '}');
 End;
 
 {..............................................................................}
@@ -8615,6 +9303,248 @@ Begin
 End;
 
 {..............................................................................}
+{ Gen_GetActiveNet - the net of the object selected on a schematic: a net     }
+{ label, a port, a power port or a wire. ONE iterator, filtered to those four }
+{ kinds, first level only, stops at the first selected object and keeps its  }
+{ Handle. The net is then asked of the COMPILED netlist of the sheet's       }
+{ project, where every wire carries its net (Altium's Properties panel shows }
+{ it the same way):                                                          }
+{   route=auto (default)    getnet, then lines when getnet finds nothing      }
+{   route=getnet            IDocument.DM_GetNet(Handle): one lookup; answers  }
+{                           wires and power ports but never a net label       }
+{   route=lines             the sheet's nets walked; a wire matched by         }
+{                           DM_Lines(j).DM_SchHandle, another object by       }
+{                           DM_AllNetItems(j).DM_SchHandle; answers all four  }
+{ Both routes take under 50 ms on a busy sheet and give the same name       }
+{ wherever both answer.                                                       }
+{ NOT USED: DM_GetNetNamesForObject returns, but reading Count on the        }
+{ IStrings it returns puts the script in break.                              }
+{ Nothing is written. Nothing is compiled unless compile=true (the bridge's  }
+{ SmartCompile: skipped while the project is unchanged since the last one).  }
+{ Params: path (optional; default the schematic in front), route, compile.   }
+{ Reply: net ("<none>" when nothing is selected, "" when the netlist has no  }
+{ net for it -- not compiled, or compiled before the object was drawn),      }
+{ kind, text (as drawn), x, y (mils), sheet, project, source, route (the    }
+{ route that answered; "" when none did), compiled (compile ran in this     }
+{ call), found, ms.                                                          }
+{..............................................................................}
+
+{ The schematic to read: the path given, else the one in front. }
+Function GanSchDoc(Path : String; Var Source : String) : ISch_Document;
+Begin
+    Result := Nil;
+    Source := '';
+    If Path <> '' Then
+    Begin
+        Try Result := SchServer.GetSchDocumentByPath(Path); Except Result := Nil; End;
+        If Result <> Nil Then Source := 'path';
+        Exit;
+    End;
+    Try Result := SchServer.GetCurrentSchDocument; Except Result := Nil; End;
+    If Result <> Nil Then Source := 'focused';
+End;
+
+{ The sheet's logical document in the netlist, and its project. }
+Function GanDmDoc(FilePath : String; Var Project : IProject) : IDocument;
+Var
+    Workspace : IWorkspace;
+    Prj : IProject;
+    Doc : IDocument;
+    Full : String;
+    I, P : Integer;
+Begin
+    Result := Nil;
+    Project := Nil;
+    Workspace := GetWorkspace;
+    If (Workspace = Nil) Or (FilePath = '') Then Exit;
+    For P := 0 To Workspace.DM_ProjectCount - 1 Do
+    Begin
+        Prj := Workspace.DM_Projects(P);
+        If Prj = Nil Then Continue;
+        For I := 0 To Prj.DM_LogicalDocumentCount - 1 Do
+        Begin
+            Doc := Prj.DM_LogicalDocuments(I);
+            If Doc = Nil Then Continue;
+            Full := '';
+            Try Full := Doc.DM_FullPath; Except End;
+            If SameText(Full, FilePath) Then
+            Begin
+                Result := Doc;
+                Project := Prj;
+                Exit;
+            End;
+        End;
+    End;
+End;
+
+{ route=lines: the net holding the object, found by its handle. }
+Function GanNetByHandle(DmDoc : IDocument; Handle : String; IsWire : Boolean) : INet;
+Var
+    Net : INet;
+    Item : INetItem;
+    I, J, N : Integer;
+Begin
+    Result := Nil;
+    For I := 0 To DmDoc.DM_NetCount - 1 Do
+    Begin
+        Net := DmDoc.DM_Nets(I);
+        If Net = Nil Then Continue;
+        If IsWire Then N := Net.DM_LineCount Else N := Net.DM_AllNetItemCount;
+        For J := 0 To N - 1 Do
+        Begin
+            If IsWire Then Item := Net.DM_Lines(J) Else Item := Net.DM_AllNetItems(J);
+            If Item = Nil Then Continue;
+            If Item.DM_SchHandle = Handle Then
+            Begin
+                Result := Net;
+                Exit;
+            End;
+        End;
+    End;
+End;
+
+Function Gen_GetActiveNet(Params : String; RequestId : String) : String;
+Var
+    Doc : ISch_Document;
+    It : ISch_Iterator;
+    Obj : ISch_GraphicalObject;
+    Lbl : ISch_NetLabel;
+    Pwr : ISch_PowerObject;
+    Prt : ISch_Port;
+    Vtx : TLocation;
+    DmDoc : IDocument;
+    Project : IProject;
+    DmNet : INet;
+    Path, Source, Route, Used, Net, Kind, Text, Handle, PrjName : String;
+    X, Y : Double;
+    Started : Cardinal;
+    Found, IsWire, Compiled : Boolean;
+Begin
+    Started := GetTickCount;
+    Path := Trim(ExtractJsonValue(Params, 'path'));
+    Route := LowerCase(Trim(ExtractJsonValue(Params, 'route')));
+    If Route = '' Then Route := 'auto';
+    If (Route <> 'auto') And (Route <> 'getnet') And (Route <> 'lines') Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_ROUTE',
+            'route is auto, getnet or lines');
+        Exit;
+    End;
+    Doc := GanSchDoc(Path, Source);
+    If Doc = Nil Then
+    Begin
+        If Path <> '' Then
+            Result := BuildErrorResponse(RequestId, 'NO_SCHDOC',
+                'No open schematic at ' + Path)
+        Else
+            Result := BuildErrorResponse(RequestId, 'NO_SCHDOC',
+                'No schematic is open');
+        Exit;
+    End;
+
+    Found := False;
+    IsWire := False;
+    Compiled := False;
+    Net := '<none>'; Kind := ''; Text := ''; Handle := ''; Used := '';
+    PrjName := ''; X := 0; Y := 0;
+    It := Doc.SchIterator_Create;
+    Try
+        It.SetState_IterationDepth(eIterateFirstLevel);
+        It.AddFilter_ObjectSet(MkSet(eNetLabel, ePort, ePowerObject, eWire));
+        Obj := It.FirstSchObject;
+        While Obj <> Nil Do
+        Begin
+            If Obj.Selection Then
+            Begin
+                Found := True;
+                Try Handle := Obj.Handle; Except Handle := ''; End;
+                If Obj.ObjectId = eNetLabel Then
+                Begin
+                    Lbl := Obj;
+                    Kind := 'netlabel';
+                    Text := Lbl.Text;
+                    X := CoordToMilsF(Lbl.Location.X);
+                    Y := CoordToMilsF(Lbl.Location.Y);
+                End
+                Else If Obj.ObjectId = ePowerObject Then
+                Begin
+                    Pwr := Obj;
+                    Kind := 'powerobject';
+                    Text := Pwr.Text;
+                    X := CoordToMilsF(Pwr.Location.X);
+                    Y := CoordToMilsF(Pwr.Location.Y);
+                End
+                Else If Obj.ObjectId = ePort Then
+                Begin
+                    Prt := Obj;
+                    Kind := 'port';
+                    Text := Prt.Name;
+                    X := CoordToMilsF(Prt.Location.X);
+                    Y := CoordToMilsF(Prt.Location.Y);
+                End
+                Else
+                Begin
+                    Kind := 'wire';
+                    IsWire := True;
+                    Try
+                        Vtx := Obj.GetState_Vertex(1);
+                        X := CoordToMilsF(Vtx.X);
+                        Y := CoordToMilsF(Vtx.Y);
+                    Except End;
+                End;
+                Break;
+            End;
+            Obj := It.NextSchObject;
+        End;
+    Finally
+        Doc.SchIterator_Destroy(It);
+    End;
+
+    { The netlist is asked only now, after the walk above is closed. }
+    If Found Then
+    Begin
+        Net := '';
+        DmDoc := GanDmDoc(Doc.DocumentName, Project);
+        If Project <> Nil Then
+        Begin
+            Try PrjName := Project.DM_ProjectFileName; Except End;
+            If ExtractJsonValue(Params, 'compile') = 'true' Then
+            Begin
+                SmartCompile(Project);
+                Compiled := True;
+            End;
+        End;
+        If (DmDoc <> Nil) And (Handle <> '') Then
+        Begin
+            If (Route = 'auto') Or (Route = 'getnet') Then
+            Begin
+                DmNet := Nil;
+                Try DmNet := DmDoc.DM_GetNet(Handle); Except DmNet := Nil; End;
+                If DmNet <> Nil Then Net := DmNet.DM_NetName;
+                If Net <> '' Then Used := 'getnet';
+            End;
+            If (Net = '') And ((Route = 'auto') Or (Route = 'lines')) Then
+            Begin
+                DmNet := GanNetByHandle(DmDoc, Handle, IsWire);
+                If DmNet <> Nil Then Net := DmNet.DM_NetName;
+                If Net <> '' Then Used := 'lines';
+            End;
+        End;
+    End;
+
+    Result := BuildSuccessResponse(RequestId, '{' + JsonStr('net', Net)
+        + ',' + JsonStr('kind', Kind) + ',' + JsonStr('text', Text)
+        + ',' + JsonFloat('x', X) + ',' + JsonFloat('y', Y)
+        + ',' + JsonStr('sheet', Doc.DocumentName)
+        + ',' + JsonStr('project', PrjName)
+        + ',' + JsonStr('source', Source)
+        + ',' + JsonStr('route', Used)
+        + ',"compiled":' + BoolToJsonStr(Compiled)
+        + ',"found":' + BoolToJsonStr(Found)
+        + ',"ms":' + IntToStr(GetTickCount - Started) + '}');
+End;
+
+{..............................................................................}
 { Gen_GetHarness - the harness of a wiring diagram: its components, pins,    }
 { splices, cables, twists, shields and no-connects by name, and each wire    }
 { with its points, colours, what its two ends meet and the splices, labels,  }
@@ -9230,16 +10160,83 @@ Begin
 End;
 
 {..............................................................................}
-{ SheetOptionsJson - the active sheet's zone, margin and border settings.      }
+{ Where a sheet counts its reference zones from, ReferenceZoneStyle on        }
+{ ISch_Document: 0 from the upper left (the default), 1 from the bottom       }
+{ right (zone 1 and zone A sit in the bottom right corner). Any other word    }
+{ is -1. A style of -1 (not read) has an empty name, any other style its      }
+{ number.                                                                     }
+{..............................................................................}
+Function SheetZoneStyleOf(Origin : String) : Integer;
+Begin
+    Result := -1;
+    If Origin = 'upper_left' Then Result := 0
+    Else If Origin = 'bottom_right' Then Result := 1;
+End;
+
+Function SheetZoneOriginName(Style : Integer) : String;
+Begin
+    If Style = 0 Then Result := 'upper_left'
+    Else If Style = 1 Then Result := 'bottom_right'
+    Else If Style < 0 Then Result := ''
+    Else Result := IntToStr(Style);
+End;
+
+{ A whole number in digits only, at most eight of them, from MinV to MaxV.    }
+{ The text is checked before StrToIntDef, which raises on a number too large  }
+{ for 32 bits instead of answering its default.                               }
+Function SheetWholeInRange(S : String; MinV, MaxV : Integer) : Boolean;
+Var
+    I, N : Integer;
+Begin
+    Result := False;
+    If (S = '') Or (Length(S) > 8) Then Exit;
+    For I := 1 To Length(S) Do
+        If (S[I] < '0') Or (S[I] > '9') Then Exit;
+    N := StrToIntDef(S, -1);
+    Result := (N >= MinV) And (N <= MaxV);
+End;
+
+{ The font a font id names, described as get_font_spec describes it: name,    }
+{ size, rotation and style. null when the id names no font (no name back).    }
+Function SheetFontJson(FontId : Integer) : String;
+Var
+    FontMgr : ISch_FontManager;
+    Size, Rotation : Integer;
+    Underline, Italic, Bold, StrikeOut : Boolean;
+    FontName : String;
+Begin
+    Result := 'null';
+    If FontId < 1 Then Exit;
+    Size := 0; Rotation := 0; Underline := False; Italic := False;
+    Bold := False; StrikeOut := False; FontName := '';
+    Try
+        FontMgr := SchServer.FontManager;
+        FontMgr.GetFontSpec(FontId, Size, Rotation, Underline, Italic, Bold, StrikeOut, FontName);
+    Except
+        FontName := '';
+    End;
+    If FontName = '' Then Exit;
+    Result := JsonObj(JsonStr('font_name', FontName) + ','
+        + JsonInt('size', Size) + ',' + JsonInt('rotation', Rotation) + ','
+        + JsonBool('bold', Bold) + ',' + JsonBool('italic', Italic) + ','
+        + JsonBool('underline', Underline) + ',' + JsonBool('strikeout', StrikeOut));
+End;
+
+{..............................................................................}
+{ SheetOptionsJson - the active sheet's zone, margin and border settings,     }
+{ where the zones are counted from, the document font and the sheet and       }
+{ border colours (Altium's BGR integers).                                     }
 {..............................................................................}
 Function SheetOptionsJson(SchDoc : ISch_Document) : String;
 Var
-    ZX, ZY, CZX, CZY, Border : Integer;
+    ZX, ZY, CZX, CZY, Border, ZoneStyle, DocFont, SheetColour, BorderColour : Integer;
     Margin, CMargin : Double;
-    RefZones, Graphics : Boolean;
+    RefZones, Graphics, TitleBlock, SheetBorder : Boolean;
 Begin
     ZX := -1; ZY := -1; CZX := -1; CZY := -1; Border := -1;
     Margin := -1; CMargin := -1; RefZones := False; Graphics := False;
+    TitleBlock := False; SheetBorder := False;
+    ZoneStyle := -1; DocFont := -1; SheetColour := -1; BorderColour := -1;
     Try ZX := SchDoc.GetState_SheetZonesX; Except End;
     Try ZY := SchDoc.GetState_SheetZonesY; Except End;
     Try CZX := SchDoc.GetState_CustomXZones; Except End;
@@ -9249,6 +10246,12 @@ Begin
     Try CMargin := CoordToMilsF(SchDoc.GetState_CustomMarginWidth); Except End;
     Try RefZones := SchDoc.GetState_ReferenceZonesOn; Except End;
     Try Graphics := SchDoc.GetState_ShowTemplateGraphics; Except End;
+    Try TitleBlock := SchDoc.TitleBlockOn; Except End;
+    Try SheetBorder := SchDoc.BorderOn; Except End;
+    Try ZoneStyle := SchDoc.GetState_ReferenceZoneStyle; Except End;
+    Try DocFont := SchDoc.GetState_SystemFont; Except End;
+    Try SheetColour := SchDoc.AreaColor; Except End;
+    Try BorderColour := SchDoc.Color; Except End;
     Result := JsonObj(
         JsonInt('zones_x', ZX) + ',' + JsonInt('zones_y', ZY) + ','
         + JsonInt('custom_zones_x', CZX) + ',' + JsonInt('custom_zones_y', CZY) + ','
@@ -9256,22 +10259,36 @@ Begin
         + JsonFloat('custom_margin_width_mils', CMargin) + ','
         + JsonInt('border_style', Border) + ','
         + JsonBool('reference_zones', RefZones) + ','
-        + JsonBool('show_template_graphics', Graphics));
+        + JsonBool('show_template_graphics', Graphics) + ','
+        + JsonBool('title_block_on', TitleBlock) + ','
+        + JsonBool('border_on', SheetBorder) + ','
+        + JsonStr('zone_origin', SheetZoneOriginName(ZoneStyle)) + ','
+        + JsonInt('document_font_id', DocFont) + ','
+        + JsonRaw('document_font', SheetFontJson(DocFont)) + ','
+        + JsonInt('sheet_color', SheetColour) + ','
+        + JsonInt('border_color', BorderColour));
 End;
 
 {..............................................................................}
 { Gen_SheetOptions - read, and optionally change, the active sheet's zones,   }
-{ margin, border style and template graphics: the SetState_ / GetState_ pairs }
-{ on ISch_Document. Empty parameters are left alone;                          }
-{ the answer is read back after the writes.                                    }
+{ margin, border style, template graphics, title block and border: the       }
+{ SetState_ / GetState_ pairs on ISch_Document. Empty parameters are left     }
+{ alone; the answer is read back after the writes.                             }
 { Params: zones_x, zones_y, custom_zones_x, custom_zones_y, margin_width,     }
 { custom_margin_width (mils), border_style, reference_zones,                   }
-{ show_template_graphics ('true' / 'false').                                   }
+{ show_template_graphics, title_block_on, border_on ('true' / 'false'),       }
+{ zone_origin ('upper_left' / 'bottom_right', ReferenceZoneStyle),            }
+{ document_font_id (a font id, SystemFont), sheet_color (AreaColor) and       }
+{ border_color (Color), both BGR integers from 0 to 16777215.                 }
+{ MEASURED (AD 25.8.1): all four write between SchBeginEdit and SchEndEdit,   }
+{ read back, draw, and are kept over save and reopen. A font id that names   }
+{ no font is refused before anything is written.                             }
 {..............................................................................}
 Function Gen_SheetOptions(Params : String; RequestId : String) : String;
 Var
     SchDoc : ISch_Document;
     ZX, ZY, CZX, CZY, Margin, CMargin, Border, RefZones, Graphics : String;
+    TitleBlock, SheetBorder, ZoneOrigin, DocFont, SheetColour, BorderColour : String;
     Wrote : Boolean;
 Begin
     ZX := ExtractJsonValue(Params, 'zones_x');
@@ -9283,10 +10300,42 @@ Begin
     Border := ExtractJsonValue(Params, 'border_style');
     RefZones := LowerCase(ExtractJsonValue(Params, 'reference_zones'));
     Graphics := LowerCase(ExtractJsonValue(Params, 'show_template_graphics'));
+    TitleBlock := LowerCase(ExtractJsonValue(Params, 'title_block_on'));
+    SheetBorder := LowerCase(ExtractJsonValue(Params, 'border_on'));
+    ZoneOrigin := LowerCase(Trim(ExtractJsonValue(Params, 'zone_origin')));
+    DocFont := Trim(ExtractJsonValue(Params, 'document_font_id'));
+    SheetColour := Trim(ExtractJsonValue(Params, 'sheet_color'));
+    BorderColour := Trim(ExtractJsonValue(Params, 'border_color'));
     SchDoc := SchServer.GetCurrentSchDocument;
     If (SchDoc = Nil) Or (SchDoc.ObjectId = eSchLib) Then
     Begin
         Result := BuildErrorResponse(RequestId, 'NO_SCHEMATIC', 'No schematic sheet is active');
+        Exit;
+    End;
+    If (ZoneOrigin <> '') And (SheetZoneStyleOf(ZoneOrigin) < 0) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'INVALID_VALUE',
+            'zone_origin is upper_left or bottom_right, not ' + ZoneOrigin + '; nothing was changed');
+        Exit;
+    End;
+    If ((SheetColour <> '') And (Not SheetWholeInRange(SheetColour, 0, 16777215)))
+        Or ((BorderColour <> '') And (Not SheetWholeInRange(BorderColour, 0, 16777215))) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'INVALID_VALUE',
+            'sheet_color and border_color are BGR integers from 0 to 16777215; nothing was changed');
+        Exit;
+    End;
+    If (DocFont <> '') And (Not SheetWholeInRange(DocFont, 1, 99999999)) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'INVALID_VALUE',
+            'document_font_id is a font id from 1 (get_font_id makes one); nothing was changed');
+        Exit;
+    End;
+    If (DocFont <> '') And (SheetFontJson(StrToIntDef(DocFont, 0)) = 'null') Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'INVALID_VALUE',
+            'font id ' + DocFont + ' names no font in this session; get one with get_font_id. '
+            + 'Nothing was changed');
         Exit;
     End;
     If ((ZX <> '') And (StrToIntDef(ZX, -1) < 1)) Or ((ZY <> '') And (StrToIntDef(ZY, -1) < 1))
@@ -9300,7 +10349,9 @@ Begin
         Exit;
     End;
     Wrote := (ZX <> '') Or (ZY <> '') Or (CZX <> '') Or (CZY <> '') Or (Margin <> '')
-        Or (CMargin <> '') Or (Border <> '') Or (RefZones <> '') Or (Graphics <> '');
+        Or (CMargin <> '') Or (Border <> '') Or (RefZones <> '') Or (Graphics <> '')
+        Or (TitleBlock <> '') Or (SheetBorder <> '') Or (ZoneOrigin <> '')
+        Or (DocFont <> '') Or (SheetColour <> '') Or (BorderColour <> '');
     If Wrote Then
     Begin
         SchBeginEdit(SchDoc, '');
@@ -9314,6 +10365,12 @@ Begin
             If Border <> '' Then SchDoc.SetState_DocumentBorderStyle(StrToIntDef(Border, 0));
             If RefZones <> '' Then SchDoc.SetState_ReferenceZonesOn(RefZones = 'true');
             If Graphics <> '' Then SchDoc.SetState_ShowTemplateGraphics(Graphics = 'true');
+            If TitleBlock <> '' Then SchDoc.SetState_TitleBlockOn(TitleBlock = 'true');
+            If SheetBorder <> '' Then SchDoc.SetState_BorderOn(SheetBorder = 'true');
+            If ZoneOrigin <> '' Then SchDoc.SetState_ReferenceZoneStyle(SheetZoneStyleOf(ZoneOrigin));
+            If DocFont <> '' Then SchDoc.SetState_SystemFont(StrToIntDef(DocFont, 1));
+            If SheetColour <> '' Then SchDoc.AreaColor := StrToIntDef(SheetColour, 0);
+            If BorderColour <> '' Then SchDoc.Color := StrToIntDef(BorderColour, 0);
         Finally
             SchEndEdit(SchDoc, 'Edit');
         End;
@@ -9330,11 +10387,15 @@ End;
 
 {..............................................................................}
 { Gen_SheetTemplate - the sheet template (.SchDot) of the active sheet: read  }
-{ it, set it, update it from its file, or remove it, with no dialog.          }
+{ it, set it, update it from its file or from the server, or remove it, with  }
+{ no dialog.                                                                  }
 {                                                                              }
 { Params: action = get (default) / set / update / remove; template_file (set: }
 { the .SchDot to apply; update: optional, else the sheet's own file); vault   }
-{ ('true': also read the vault link the sheet carries).                       }
+{ ('true': also read the vault link the sheet carries); vault_guid and        }
+{ revision_guid (set / update from the server, in place of template_file);    }
+{ parameter_action (server set: none / add_new, the default / override_all /  }
+{ auto, Altium TTemplateUpdateAction 0 / 1 / 2 / 3).                          }
 {                                                                              }
 { SET and UPDATE run Altium's own Sch:ChangeCurrentTemplate with              }
 { TemplateSource=Local, FileName and Silent=True. MEASURED (AD 25.8.1): that  }
@@ -9348,6 +10409,18 @@ End;
 { object (eTemplate, the container of the border / title block graphics, as   }
 { ExtractTemplate.pas finds it) leaves the sheet and the file name is         }
 { cleared. Sheet size and the standard title block flag stay as they are.     }
+{                                                                              }
+{ A SERVER template goes through SchServer, which is handed the server        }
+{ document: SetDocumentManagedTemplate(Doc, Vault, Revision, Action, True)    }
+{ downloads the .SchDot into the vault cache, applies it and writes the five  }
+{ link fields (vault, item, revision GUIDs and names); UpdateDocumentTemplate }
+{ (Doc, Vault, Revision) moves a linked sheet to that revision and keeps the  }
+{ link. MEASURED (AD 25.8.1, on the sheet in front): both apply with no       }
+{ dialog and are kept over save and reopen. An update with no file and no     }
+{ GUIDs on a linked sheet updates from the vault and revision the sheet       }
+{ carries: the process route re-applies the cached file as a local template   }
+{ and drops the link. The workspace template manager is never asked: its      }
+{ server template and template list calls stopped the script on AD 25.8.1.    }
 {..............................................................................}
 
 Function SheetTemplateObject(SchDoc : ISch_Document) : ISch_GraphicalObject;
@@ -9466,9 +10539,70 @@ Begin
     Try Result := SchDoc.GetState_TemplateFileName; Except End;
 End;
 
-{ The vault link a sheet set from the server carries. Read only when asked: }
-{ these names are in the script engine's table but not yet proven on        }
-{ ISch_Document, and an unknown one stops the script.                        }
+{ A GUID compared the way Altium writes it: upper case, no braces round it. }
+Function SheetTemplateGuidKey(S : String) : String;
+Begin
+    Result := UpperCase(Trim(S));
+    If (Length(Result) >= 2) And (Copy(Result, 1, 1) = Chr(123))
+        And (Copy(Result, Length(Result), 1) = Chr(125)) Then
+        Result := Copy(Result, 2, Length(Result) - 2);
+End;
+
+{ A vault or revision GUID given by the caller: 8-4-4-4-12 hex digits, as   }
+{ Altium writes it. Case and braces are forgiven; any other text reads as    }
+{ empty, which the caller refuses, so nothing else reaches the server call.  }
+Function SheetTemplateGuid(S : String) : String;
+Var
+    T, C : String;
+    I : Integer;
+Begin
+    Result := '';
+    T := SheetTemplateGuidKey(S);
+    If Length(T) <> 36 Then Exit;
+    For I := 1 To 36 Do
+    Begin
+        C := Copy(T, I, 1);
+        If (I = 9) Or (I = 14) Or (I = 19) Or (I = 24) Then
+        Begin
+            If C <> '-' Then Exit;
+        End
+        Else If Pos(C, '0123456789ABCDEF') = 0 Then Exit;
+    End;
+    Result := T;
+End;
+
+{ What a server template does to the sheet parameters, as Altium            }
+{ TTemplateUpdateAction: 0 do nothing, 1 only add new parameters (the        }
+{ default), 2 override all parameters, 3 auto. -1 for any other name.        }
+Function SheetTemplateUpdateAction(Name : String) : Integer;
+Var
+    W : String;
+Begin
+    W := LowerCase(Trim(Name));
+    If (W = '') Or (W = 'add_new') Then Result := 1
+    Else If W = 'none' Then Result := 0
+    Else If W = 'override_all' Then Result := 2
+    Else If W = 'auto' Then Result := 3
+    Else Result := -1;
+End;
+
+{ The vault and revision GUIDs of the server template a sheet is linked to, }
+{ '' when it has none. Read on ISch_Document (AD 25.8.1).                    }
+Function SheetTemplateLinkVault(SchDoc : ISch_Document) : String;
+Begin
+    Result := '';
+    Try Result := SchDoc.TemplateVaultGUID; Except End;
+End;
+
+Function SheetTemplateLinkRevision(SchDoc : ISch_Document) : String;
+Begin
+    Result := '';
+    Try Result := SchDoc.TemplateRevisionGUID; Except End;
+End;
+
+{ The vault link a sheet set from the server carries: read when asked, and }
+{ after a set or update from the server. The five names were read on        }
+{ ISch_Document on AD 25.8.1; an older Altium without them stops the script. }
 Function SheetTemplateVaultJson(SchDoc : ISch_Document) : String;
 Var
     VaultGuid, ItemGuid, RevGuid, VaultHrid, RevHrid : String;
@@ -9517,11 +10651,12 @@ Function Gen_SheetTemplate(Params : String; RequestId : String) : String;
 Var
     SchDoc, Front : ISch_Document;
     What, TplFile, Before, After, Data, SheetPath : String;
-    Vault, Ok, Shown : Boolean;
+    RawVault, RawRev, VaultGuid, RevGuid, ActName : String;
+    Vault, Ok, Shown, Server : Boolean;
     PrevView : IServerDocumentView;
     SheetDoc : IServerDocument;
     Tpl : ISch_GraphicalObject;
-    Guard, Removed, Count, Children : Integer;
+    Guard, Removed, Count, Children, UpdAction : Integer;
     LastAddr, ThisAddr : Integer;
 Begin
     What := LowerCase(ExtractJsonValue(Params, 'action'));
@@ -9533,6 +10668,53 @@ Begin
         Result := BuildErrorResponse(RequestId, 'BAD_ACTION',
             'action is get, set, update or remove');
         Exit;
+    End;
+    { A server template: both GUIDs, for set and update, never with a file. }
+    RawVault := ExtractJsonValue(Params, 'vault_guid');
+    RawRev := ExtractJsonValue(Params, 'revision_guid');
+    Server := (RawVault <> '') Or (RawRev <> '');
+    VaultGuid := '';
+    RevGuid := '';
+    If Server Then
+    Begin
+        If (What <> 'set') And (What <> 'update') Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'BAD_ARGUMENT',
+                'vault_guid and revision_guid are for set and update');
+            Exit;
+        End;
+        If TplFile <> '' Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'BAD_ARGUMENT',
+                'Give template_file or vault_guid and revision_guid, not both');
+            Exit;
+        End;
+        VaultGuid := SheetTemplateGuid(RawVault);
+        RevGuid := SheetTemplateGuid(RawRev);
+        If (VaultGuid = '') Or (RevGuid = '') Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'BAD_GUID',
+                'vault_guid and revision_guid are both needed, each as 8-4-4-4-12 hex digits');
+            Exit;
+        End;
+    End;
+    UpdAction := 1;
+    ActName := ExtractJsonValue(Params, 'parameter_action');
+    If ActName <> '' Then
+    Begin
+        If Not (Server And (What = 'set')) Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'BAD_ARGUMENT',
+                'parameter_action is for a set from the server');
+            Exit;
+        End;
+        UpdAction := SheetTemplateUpdateAction(ActName);
+        If UpdAction < 0 Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'BAD_ARGUMENT',
+                'parameter_action is none, add_new, override_all or auto');
+            Exit;
+        End;
     End;
     { The named sheet, else the one in front. }
     SheetPath := ExtractJsonValue(Params, 'file_path');
@@ -9556,33 +10738,48 @@ Begin
     Before := SheetTemplateFile(SchDoc);
     Shown := False;
     PrevView := Nil;
+    SheetDoc := Nil;
     Ok := True;
     Removed := 0;
 
     If (What = 'set') Or (What = 'update') Then
     Begin
-        If (What = 'update') And (TplFile = '') Then TplFile := Before;
-        If TplFile = '' Then
+        { An update with no file and no GUIDs keeps a server link: it uses }
+        { the vault and revision the sheet carries. The values come from   }
+        { Altium, so they are handed back as read.                         }
+        If (What = 'update') And (Not Server) And (TplFile = '') Then
         Begin
-            Result := BuildErrorResponse(RequestId, 'NO_TEMPLATE',
-                'The sheet has no template to update; give template_file');
-            Exit;
+            VaultGuid := Trim(SheetTemplateLinkVault(SchDoc));
+            RevGuid := Trim(SheetTemplateLinkRevision(SchDoc));
+            Server := (VaultGuid <> '') And (RevGuid <> '');
         End;
-        If LowerCase(ExtractFileExt(TplFile)) <> '.schdot' Then
+        If Not Server Then
         Begin
-            Result := BuildErrorResponse(RequestId, 'NOT_A_TEMPLATE',
-                'template_file must be a .SchDot: ' + TplFile);
-            Exit;
-        End;
-        If Not FileExists(TplFile) Then
-        Begin
-            Result := BuildErrorResponse(RequestId, 'TEMPLATE_NOT_FOUND',
-                'No such file: ' + TplFile);
-            Exit;
+            If (What = 'update') And (TplFile = '') Then TplFile := Before;
+            If TplFile = '' Then
+            Begin
+                Result := BuildErrorResponse(RequestId, 'NO_TEMPLATE',
+                    'The sheet has no template to update; give template_file');
+                Exit;
+            End;
+            If LowerCase(ExtractFileExt(TplFile)) <> '.schdot' Then
+            Begin
+                Result := BuildErrorResponse(RequestId, 'NOT_A_TEMPLATE',
+                    'template_file must be a .SchDot: ' + TplFile);
+                Exit;
+            End;
+            If Not FileExists(TplFile) Then
+            Begin
+                Result := BuildErrorResponse(RequestId, 'TEMPLATE_NOT_FOUND',
+                    'No such file: ' + TplFile);
+                Exit;
+            End;
         End;
         { Sch:ChangeCurrentTemplate acts on the sheet in front: a named    }
         { sheet behind another is brought forward for it, and the view the }
-        { user had is put back afterwards.                                 }
+        { user had is put back afterwards. The server calls are handed the }
+        { document, but were measured only on the sheet in front, so they  }
+        { get the same treatment.                                          }
         Front := SchServer.GetCurrentSchDocument;
         If (Front = Nil) Or (UpperCase(Front.DocumentName) <> UpperCase(SchDoc.DocumentName)) Then
         Begin
@@ -9605,20 +10802,49 @@ Begin
                 Exit;
             End;
         End;
-        ResetParameters;
-        AddStringParameter('TemplateSource', 'Local');
-        AddStringParameter('FileName', TplFile);
-        AddStringParameter('Silent', 'True');
-        RunProcess('Sch:ChangeCurrentTemplate');
+        If Server Then
+        Begin
+            SheetDoc := Nil;
+            Try SheetDoc := Client.GetDocumentByPath(SchDoc.DocumentName); Except SheetDoc := Nil; End;
+            If SheetDoc <> Nil Then
+            Begin
+                If What = 'set' Then
+                    SchServer.SetDocumentManagedTemplate(SheetDoc, VaultGuid, RevGuid, UpdAction, True)
+                Else
+                    SchServer.UpdateDocumentTemplate(SheetDoc, VaultGuid, RevGuid);
+            End;
+        End
+        Else
+        Begin
+            ResetParameters;
+            AddStringParameter('TemplateSource', 'Local');
+            AddStringParameter('FileName', TplFile);
+            AddStringParameter('Silent', 'True');
+            RunProcess('Sch:ChangeCurrentTemplate');
+        End;
         If Shown And (PrevView <> Nil) Then
         Begin
             Try Client.ShowDocument(PrevView.OwnerDocument); Except End;
         End;
+        If Server And (SheetDoc = Nil) Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'NO_SERVER_DOCUMENT',
+                'Altium has no open document for ' + SchDoc.DocumentName + '; save the sheet first');
+            Exit;
+        End;
+        If Server Then SchDoc.UpdateDocumentProperties;
         SchDoc.GraphicallyInvalidate;
         If SchDoc <> Nil Then MarkDocDirtyByPath(SchDoc.DocumentName);
         After := SheetTemplateFile(SchDoc);
         Count := SheetTemplateCount(SchDoc, Children);
-        Ok := (LowerCase(After) = LowerCase(TplFile)) And (Count = 1);
+        { A server template is judged by the link the sheet reads back:    }
+        { the vault and revision asked, with a template file.              }
+        If Server Then
+            Ok := (After <> '')
+                And (SheetTemplateGuidKey(SheetTemplateLinkVault(SchDoc)) = SheetTemplateGuidKey(VaultGuid))
+                And (SheetTemplateGuidKey(SheetTemplateLinkRevision(SchDoc)) = SheetTemplateGuidKey(RevGuid))
+        Else
+            Ok := (LowerCase(After) = LowerCase(TplFile)) And (Count = 1);
     End
     Else If What = 'remove' Then
     Begin
@@ -9657,7 +10883,16 @@ Begin
         + ',' + JsonBool('applied', Ok)
         + ',' + JsonStr('template_before', Before);
     If What = 'remove' Then Data := Data + ',' + JsonInt('removed', Removed);
-    Data := Data + ',' + SheetTemplateJson(SchDoc, Vault);
+    If (What = 'set') Or (What = 'update') Then
+    Begin
+        If Server Then
+            Data := Data + ',' + JsonStr('template_source', 'server')
+                + ',' + JsonRaw('asked', JsonObj(JsonStr('vault_guid', VaultGuid)
+                + ',' + JsonStr('revision_guid', RevGuid)))
+        Else
+            Data := Data + ',' + JsonStr('template_source', 'local');
+    End;
+    Data := Data + ',' + SheetTemplateJson(SchDoc, Vault Or Server);
     If LowerCase(ExtractJsonValue(Params, 'boxes')) = 'true' Then
         Data := Data + ',' + JsonRaw('template_boxes', SheetTemplateBoxes(SchDoc));
     Result := BuildSuccessResponse(RequestId, JsonObj(Data));
@@ -11583,8 +12818,186 @@ Begin
 End;
 
 {..............................................................................}
+{ SHEET PARAMETERS. A sheet keeps its own parameters (the title block fields  }
+{ and the sheet-level design rules) as the first-level parameters of the      }
+{ document; a part keeps its parameters inside the part, so the first-level   }
+{ walk never reaches one. Measured on AD 25.8.1: every sheet carries 27       }
+{ system parameters (CurrentTime ... SheetNumber, SheetTotal, Rule), hidden,  }
+{ with ReadOnlyState 1. ReadOnlyState: 0 none, 1 the name is read-only, 2     }
+{ the value is read-only, 3 both. A sheet rule is a parameter named Rule      }
+{ whose value is the rule record: KEY=VALUE fields joined by a bar.           }
+{..............................................................................}
+
+{ True when the read-only state locks the name. }
+Function SheetParamNameLocked(State : Integer) : Boolean;
+Begin
+    Result := (State = 1) Or (State = 3);
+End;
+
+{ True when the read-only state locks the value. }
+Function SheetParamValueLocked(State : Integer) : Boolean;
+Begin
+    Result := (State = 2) Or (State = 3);
+End;
+
+{ A system parameter with a locked name is made again by Altium on the next  }
+{ load, with the value *, so removing one only loses its value. A user       }
+{ parameter, and a Rule parameter a user added (it reads as a system         }
+{ parameter too, with state 0), may be removed.                              }
+Function SheetParamRemovable(IsSystem : Boolean; State : Integer) : Boolean;
+Begin
+    Result := Not (IsSystem And (State <> 0));
+End;
+
+{ The empty Rule of the sheet: the system Rule parameter still holding *.    }
+{ Altium writes the first rule given to a sheet into it.                     }
+Function SheetRuleSlotFree(Name : String; Value : String; State : Integer) : Boolean;
+Begin
+    Result := SameText(Trim(Name), 'Rule') And (State <> 0) And (Trim(Value) = '*');
+End;
+
+{ A rule record: KEY=VALUE fields, one of them RULEKIND. }
+Function SheetParamIsRuleText(Value : String) : Boolean;
+Begin
+    Result := Pos('RULEKIND=', UpperCase(Value)) > 0;
+End;
+
+{ Why Value cannot be written into a parameter named Name, or empty. A      }
+{ parameter named Rule holds a rule record, or * for the empty system Rule;  }
+{ anything else Altium replaces with an empty rule (PcbType=ProtelPcb).      }
+Function SheetRuleValueProblem(Name : String; Value : String) : String;
+Begin
+    Result := '';
+    If Not SameText(Trim(Name), 'Rule') Then Exit;
+    If Trim(Value) = '*' Then Exit;
+    If SheetParamIsRuleText(Value) Then Exit;
+    Result := 'a parameter named Rule holds a rule record (KEY=VALUE fields '
+        + 'joined by |, one of them RULEKIND), or * for the empty system Rule';
+End;
+
+{ The index asked for, or -1 when it is not a whole number from 0. Checked  }
+{ by its characters first: StrToIntDef raises on a number past 32 bits.     }
+Function SheetParamIndexOf(IndexStr : String) : Integer;
+Var
+    S : String;
+Begin
+    Result := -1;
+    S := Trim(IndexStr);
+    If Not IsIntStr(S) Then Exit;
+    If Length(S) > 8 Then Exit;
+    Result := StrToIntDef(S, -1);
+    If Result < 0 Then Result := -1;
+End;
+
+{ Why no single sheet parameter is meant, or empty. Want is the index asked  }
+{ for (-1 when none or not a number), Count the parameters of the sheet,     }
+{ NameAt the name of the one at Want, Hits and HitList how many are named    }
+{ Name and their indices. Code takes the error code.                         }
+Function SheetParamPickProblem(IndexStr : String; Want : Integer; Name : String;
+    NameAt : String; Count : Integer; Hits : Integer; HitList : String;
+    Var Code : String) : String;
+Begin
+    Result := '';
+    Code := '';
+    If (Trim(IndexStr) = '') And (Name = '') Then
+    Begin
+        Code := 'MISSING_PARAM';
+        Result := 'give the parameter by index (as listed) or by name';
+        Exit;
+    End;
+    If Trim(IndexStr) <> '' Then
+    Begin
+        If (Want < 0) Or (Want >= Count) Then
+        Begin
+            Code := 'BAD_INDEX';
+            Result := 'index ' + Trim(IndexStr) + ' names no parameter: the sheet has '
+                + IntToStr(Count) + ', index 0 to ' + IntToStr(Count - 1);
+            Exit;
+        End;
+        If (Name <> '') And (Not SameText(NameAt, Name)) Then
+        Begin
+            Code := 'PARAMETER_CHANGED';
+            Result := 'the parameter at index ' + IntToStr(Want) + ' is "' + NameAt
+                + '", not "' + Name + '"; list the parameters again';
+        End;
+        Exit;
+    End;
+    If Hits = 0 Then
+    Begin
+        Code := 'NOT_FOUND';
+        Result := 'no parameter of this sheet is named "' + Name + '"';
+        Exit;
+    End;
+    If Hits > 1 Then
+    Begin
+        Code := 'AMBIGUOUS_NAME';
+        Result := IntToStr(Hits) + ' parameters of this sheet are named "' + Name
+            + '" (index ' + HitList + '); give the index of one';
+    End;
+End;
+
+{ One sheet parameter as JSON, with its index in the first-level walk. }
+Function SheetParamJson(P : ISch_Parameter; Idx : Integer) : String;
+Var
+    PName, PValue, Extra : String;
+    State : Integer;
+    HiddenFlag, SysFlag, RuleFlag : Boolean;
+Begin
+    PName := '';
+    PValue := '';
+    State := 0;
+    HiddenFlag := False;
+    SysFlag := False;
+    RuleFlag := False;
+    Try PName := P.Name; Except End;
+    Try PValue := P.Text; Except End;
+    Try HiddenFlag := P.IsHidden; Except End;
+    Try State := P.ReadOnlyState; Except End;
+    Try SysFlag := P.IsSystemParameter; Except End;
+    Try RuleFlag := P.IsRule; Except End;
+    Extra := '';
+    If SheetRuleSlotFree(PName, PValue, State) Then
+        Extra := ',' + JsonBool('empty_rule_slot', True);
+    Result := JsonObj(JsonInt('index', Idx) + ','
+        + JsonStr('name', PName) + ','
+        + JsonStr('value', PValue) + ','
+        + JsonBool('hidden', HiddenFlag) + ','
+        + JsonInt('read_only_state', State) + ','
+        + JsonBool('name_read_only', SheetParamNameLocked(State)) + ','
+        + JsonBool('value_read_only', SheetParamValueLocked(State)) + ','
+        + JsonBool('system', SysFlag) + ','
+        + JsonBool('rule', RuleFlag) + ','
+        + JsonBool('removable', SheetParamRemovable(SysFlag, State))
+        + Extra);
+End;
+
+{ How many parameters the sheet itself holds. }
+Function SheetParamCount(SchDoc : ISch_Document) : Integer;
+Var
+    It : ISch_Iterator;
+    P : ISch_Parameter;
+Begin
+    Result := 0;
+    It := SchDoc.SchIterator_Create;
+    It.SetState_IterationDepth(eIterateFirstLevel);
+    It.AddFilter_ObjectSet(MkSet(eParameter));
+    Try
+        P := It.FirstSchObject;
+        While P <> Nil Do
+        Begin
+            Result := Result + 1;
+            P := It.NextSchObject;
+        End;
+    Finally
+        SchDoc.SchIterator_Destroy(It);
+    End;
+End;
+
+{..............................................................................}
 { Get title block / sheet parameters from a schematic sheet                   }
 { Params: file_path (optional, defaults to active document)                   }
+{ Each with its index in the walk, hidden, the read-only state and whether  }
+{ it is a system parameter or a rule (SheetParamJson).                       }
 {..............................................................................}
 
 Function Gen_GetSheetParameters(Params : String; RequestId : String) : String;
@@ -11627,8 +13040,7 @@ Begin
         Begin
             If Not First Then JsonItems := JsonItems + ',';
             First := False;
-            JsonItems := JsonItems + '{"name":"' + EscapeJsonString(Param.Name) +
-                '","value":"' + EscapeJsonString(Param.Text) + '"}';
+            JsonItems := JsonItems + SheetParamJson(Param, ParamCount);
             Inc(ParamCount);
             Param := Iterator.NextSchObject;
         End;
@@ -11639,6 +13051,435 @@ Begin
     Result := BuildSuccessResponse(RequestId,
         '{"count":' + IntToStr(ParamCount) +
         ',"parameters":[' + JsonItems + ']}');
+End;
+
+{..............................................................................}
+{ Add, change or remove ONE parameter of a sheet itself, never of a part.     }
+{ Params: action (add, set, remove), file_path (else the sheet in front),     }
+{ index (from get_sheet_parameters) and / or name, value with set_value true, }
+{ hidden true / false (add: default true).                                    }
+{ add: a parameter named Rule goes into the empty system Rule (value *) when  }
+{ the sheet still has it, as the Properties panel does; any other is made as  }
+{ a new parameter (SchObjectFactory, RegisterSchObjectInContainer), the way   }
+{ project.set_document_parameter adds one. Add_Parameter is not used: on AD   }
+{ 25.8.1 it made the parameter but returned False with the parameter          }
+{ unassigned, and for the name Rule replaced the value with an empty rule.    }
+{ set: the value and / or the hidden flag, inside SchBeginModify and          }
+{ SchEndModify; a value Altium holds read-only is refused.                    }
+{ remove: SchDoc.RemoveSchObject; a system parameter with a locked name is    }
+{ refused, since Altium makes it again on the next load and only its value   }
+{ would be lost. Remove_Parameter is not used: on a system parameter it      }
+{ raised a modal box on AD 25.8.1.                                           }
+{ Every write is read back, and marks the sheet; nothing is saved.           }
+{..............................................................................}
+
+Function Gen_SheetParameters(Params : String; RequestId : String) : String;
+Var
+    SchDoc : ISch_Document;
+    It : ISch_Iterator;
+    P, Target, Slot, Made, Exact, LastNamed : ISch_Parameter;
+    What, FilePath, DocPath, IndexStr, Name, Value, HiddenStr : String;
+    Problem, Code, NameAt, HitList, Route, Got, Note, Data, PName, PText : String;
+    OldName, OldValue, Before : String;
+    Want, Count, After, Hits, TargetIndex, SlotIndex, State, ByName : Integer;
+    ExactIndex, LastIndex : Integer;
+    SetValue, Hidden, Applied, Found, RuleName, Kept, GotHidden : Boolean;
+    SysFlag, RuleFlag : Boolean;
+Begin
+    What := LowerCase(Trim(ExtractJsonValue(Params, 'action')));
+    If (What <> 'add') And (What <> 'set') And (What <> 'remove') Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_ACTION',
+            'action is add, set or remove; get_sheet_parameters lists them');
+        Exit;
+    End;
+    { The named sheet, else the one in front. }
+    FilePath := ExtractJsonValue(Params, 'file_path');
+    If FilePath <> '' Then
+    Begin
+        SchDoc := SchDocByPathLoading(FilePath);
+        If SchDoc = Nil Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'SHEET_NOT_FOUND',
+                'No schematic sheet at ' + FilePath + '. Nothing was changed.');
+            Exit;
+        End;
+    End
+    Else
+        SchDoc := SchServer.GetCurrentSchDocument;
+    If (SchDoc = Nil) Or (SchDoc.ObjectId = eSchLib) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_SCHEMATIC',
+            'No schematic sheet is active (a library has no sheet parameters). Nothing was changed.');
+        Exit;
+    End;
+    DocPath := FilePath;
+    If DocPath = '' Then DocPath := SchDoc.DocumentName;
+
+    IndexStr := Trim(ExtractJsonValue(Params, 'index'));
+    Name := Trim(ExtractJsonValue(Params, 'name'));
+    Value := ExtractJsonValue(Params, 'value');
+    SetValue := LowerCase(ExtractJsonValue(Params, 'set_value')) = 'true';
+    HiddenStr := LowerCase(Trim(ExtractJsonValue(Params, 'hidden')));
+    If (HiddenStr <> '') And (HiddenStr <> 'true') And (HiddenStr <> 'false') Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'INVALID_PARAMS',
+            'hidden is true or false. Nothing was changed.');
+        Exit;
+    End;
+    Note := '';
+    Data := '';
+
+    If What = 'add' Then
+    Begin
+        If Name = '' Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'MISSING_PARAM',
+                'add needs a name. Nothing was changed.');
+            Exit;
+        End;
+        RuleName := SameText(Name, 'Rule');
+        If RuleName And (Not SheetParamIsRuleText(Value)) Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'INVALID_PARAMS',
+                SheetRuleValueProblem(Name, '') + '. Nothing was changed.');
+            Exit;
+        End;
+        Hidden := HiddenStr <> 'false';
+
+        { The empty system Rule, when a rule is added and the sheet has it, }
+        { and the parameters already of that name.                          }
+        Slot := Nil;
+        SlotIndex := -1;
+        Count := 0;
+        Hits := 0;
+        HitList := '';
+        It := SchDoc.SchIterator_Create;
+        It.SetState_IterationDepth(eIterateFirstLevel);
+        It.AddFilter_ObjectSet(MkSet(eParameter));
+        Try
+            P := It.FirstSchObject;
+            While P <> Nil Do
+            Begin
+                PName := '';
+                Try PName := P.Name; Except End;
+                If SameText(PName, Name) Then
+                Begin
+                    Hits := Hits + 1;
+                    If HitList <> '' Then HitList := HitList + ', ';
+                    HitList := HitList + IntToStr(Count);
+                End;
+                If RuleName And (Slot = Nil) Then
+                Begin
+                    PText := '';
+                    State := 0;
+                    Try PText := P.Text; Except End;
+                    Try State := P.ReadOnlyState; Except End;
+                    If SheetRuleSlotFree(PName, PText, State) Then
+                    Begin
+                        Slot := P;
+                        SlotIndex := Count;
+                    End;
+                End;
+                Count := Count + 1;
+                P := It.NextSchObject;
+            End;
+        Finally
+            SchDoc.SchIterator_Destroy(It);
+        End;
+
+        Made := Nil;
+        Route := 'new';
+        SchBeginEdit(SchDoc, '');
+        Try
+            If Slot <> Nil Then
+            Begin
+                Route := 'rule_slot';
+                SchBeginModify(Slot);
+                Slot.Text := Value;
+                Try Slot.IsHidden := Hidden; Except NoteWriteFailed('sheet Rule IsHidden'); End;
+                SchEndModify(Slot);
+            End
+            Else
+            Begin
+                Made := SchServer.SchObjectFactory(eParameter, eCreate_Default);
+                If Made <> Nil Then
+                Begin
+                    Made.Name := Name;
+                    Made.Text := Value;
+                    Try Made.IsHidden := Hidden; Except NoteWriteFailed('sheet parameter IsHidden'); End;
+                    SchDoc.RegisterSchObjectInContainer(Made);
+                    SchRegisterObject(SchDoc, Made);
+                End;
+            End;
+        Finally
+            SchEndEdit(SchDoc, 'Edit');
+        End;
+        If (Slot = Nil) And (Made = Nil) Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'CREATE_FAILED',
+                'Altium did not create the parameter. Nothing was changed.');
+            Exit;
+        End;
+
+        { Read back: the parameter written, found again in the sheet. }
+        Target := Nil;
+        TargetIndex := -1;
+        If Slot <> Nil Then
+        Begin
+            Target := Slot;
+            TargetIndex := SlotIndex;
+        End
+        Else
+        Begin
+            Got := '';
+            Try Got := Made.Text; Except End;
+            Exact := Nil;
+            LastNamed := Nil;
+            ExactIndex := -1;
+            LastIndex := -1;
+            After := 0;
+            It := SchDoc.SchIterator_Create;
+            It.SetState_IterationDepth(eIterateFirstLevel);
+            It.AddFilter_ObjectSet(MkSet(eParameter));
+            Try
+                P := It.FirstSchObject;
+                While P <> Nil Do
+                Begin
+                    PName := '';
+                    PText := '';
+                    Try PName := P.Name; Except End;
+                    Try PText := P.Text; Except End;
+                    If SameText(PName, Name) Then
+                    Begin
+                        LastNamed := P;
+                        LastIndex := After;
+                        If PText = Got Then
+                        Begin
+                            Exact := P;
+                            ExactIndex := After;
+                        End;
+                    End;
+                    After := After + 1;
+                    P := It.NextSchObject;
+                End;
+            Finally
+                SchDoc.SchIterator_Destroy(It);
+            End;
+            If Exact <> Nil Then
+            Begin
+                Target := Exact;
+                TargetIndex := ExactIndex;
+            End
+            Else If After = Count + 1 Then
+            Begin
+                Target := LastNamed;
+                TargetIndex := LastIndex;
+            End;
+        End;
+        After := SheetParamCount(SchDoc);
+
+        Found := Target <> Nil;
+        Got := '';
+        GotHidden := False;
+        RuleFlag := False;
+        If Found Then
+        Begin
+            Try Got := Target.Text; Except End;
+            Try GotHidden := Target.IsHidden; Except End;
+            Try RuleFlag := Target.IsRule; Except End;
+        End;
+        Kept := Found And (Got = Value);
+        If RuleName Then
+            Applied := Found And RuleFlag And SheetParamIsRuleText(Got)
+        Else
+            Applied := Kept And (GotHidden = Hidden);
+        If Not Found Then
+            Note := 'the new parameter was not found on the sheet afterwards'
+        Else If RuleName And (Not Applied) Then
+            Note := 'Altium did not keep the rule: it reads back as "' + Got + '"'
+        Else If Not Applied Then
+            Note := 'the value or the hidden flag did not read back as written'
+        Else If (Route = 'new') And (Hits > 0) And (Not RuleName) Then
+            Note := 'the sheet already had a parameter named "' + Name + '" (index '
+                + HitList + '); set and remove now need the index';
+
+        Data := JsonStr('action', 'add') + ','
+            + JsonStr('route', Route) + ','
+            + JsonBool('found', Found) + ','
+            + JsonBool('applied', Applied) + ','
+            + JsonBool('value_kept', Kept) + ','
+            + JsonInt('count', After);
+        If Found Then
+            Data := Data + ',' + JsonRaw('parameter', SheetParamJson(Target, TargetIndex));
+    End
+    Else
+    Begin
+        { set and remove: the one parameter meant, by index and / or name. }
+        Want := -1;
+        If IndexStr <> '' Then Want := SheetParamIndexOf(IndexStr);
+        Count := 0;
+        Hits := 0;
+        HitList := '';
+        NameAt := '';
+        Target := Nil;
+        ByName := -1;
+        It := SchDoc.SchIterator_Create;
+        It.SetState_IterationDepth(eIterateFirstLevel);
+        It.AddFilter_ObjectSet(MkSet(eParameter));
+        Try
+            P := It.FirstSchObject;
+            While P <> Nil Do
+            Begin
+                PName := '';
+                Try PName := P.Name; Except End;
+                If (IndexStr <> '') And (Count = Want) Then
+                Begin
+                    Target := P;
+                    NameAt := PName;
+                End;
+                If (Name <> '') And SameText(PName, Name) Then
+                Begin
+                    Hits := Hits + 1;
+                    If HitList <> '' Then HitList := HitList + ', ';
+                    HitList := HitList + IntToStr(Count);
+                    If IndexStr = '' Then
+                    Begin
+                        Target := P;
+                        ByName := Count;
+                    End;
+                End;
+                Count := Count + 1;
+                P := It.NextSchObject;
+            End;
+        Finally
+            SchDoc.SchIterator_Destroy(It);
+        End;
+        Problem := SheetParamPickProblem(IndexStr, Want, Name, NameAt, Count, Hits, HitList, Code);
+        If (Problem = '') And (Target = Nil) Then
+        Begin
+            Code := 'NOT_FOUND';
+            Problem := 'the parameter was not found on the sheet';
+        End;
+        If Problem <> '' Then
+        Begin
+            Result := BuildErrorResponse(RequestId, Code, Problem + '. Nothing was changed.');
+            Exit;
+        End;
+        If IndexStr <> '' Then TargetIndex := Want Else TargetIndex := ByName;
+
+        OldName := '';
+        OldValue := '';
+        State := 0;
+        SysFlag := False;
+        Try OldName := Target.Name; Except End;
+        Try OldValue := Target.Text; Except End;
+        Try State := Target.ReadOnlyState; Except End;
+        Try SysFlag := Target.IsSystemParameter; Except End;
+
+        If What = 'set' Then
+        Begin
+            If (Not SetValue) And (HiddenStr = '') Then
+            Begin
+                Result := BuildErrorResponse(RequestId, 'MISSING_PARAM',
+                    'set needs a value, hidden or both. Nothing was changed.');
+                Exit;
+            End;
+            If SetValue And SheetParamValueLocked(State) Then
+            Begin
+                Result := BuildErrorResponse(RequestId, 'VALUE_READ_ONLY',
+                    'the value of "' + OldName + '" is read-only in Altium (read-only state '
+                    + IntToStr(State) + '). Nothing was changed.');
+                Exit;
+            End;
+            If SetValue Then
+            Begin
+                Problem := SheetRuleValueProblem(OldName, Value);
+                If Problem <> '' Then
+                Begin
+                    Result := BuildErrorResponse(RequestId, 'INVALID_PARAMS',
+                        Problem + '. Nothing was changed.');
+                    Exit;
+                End;
+            End;
+            SchBeginEdit(SchDoc, '');
+            Try
+                SchBeginModify(Target);
+                If SetValue Then Target.Text := Value;
+                If HiddenStr <> '' Then
+                Begin
+                    Try Target.IsHidden := (HiddenStr = 'true'); Except NoteWriteFailed('sheet parameter IsHidden'); End;
+                End;
+                SchEndModify(Target);
+            Finally
+                SchEndEdit(SchDoc, 'Edit');
+            End;
+
+            Got := '';
+            GotHidden := False;
+            RuleFlag := False;
+            Try Got := Target.Text; Except End;
+            Try GotHidden := Target.IsHidden; Except End;
+            Try RuleFlag := Target.IsRule; Except End;
+            Kept := (Not SetValue) Or (Got = Value);
+            If SetValue And SameText(OldName, 'Rule') And (Trim(Value) <> '*') Then
+                Applied := RuleFlag And SheetParamIsRuleText(Got)
+            Else
+                Applied := Kept;
+            If HiddenStr <> '' Then Applied := Applied And (GotHidden = (HiddenStr = 'true'));
+            If SetValue And SameText(OldName, 'Rule') And (Not Applied) Then
+                Note := 'Altium did not keep the rule: it reads back as "' + Got + '"'
+            Else If Not Applied Then
+                Note := 'the value or the hidden flag did not read back as written';
+            Data := JsonStr('action', 'set') + ','
+                + JsonBool('applied', Applied) + ','
+                + JsonBool('value_kept', Kept) + ','
+                + JsonStr('previous_value', OldValue) + ','
+                + JsonInt('count', Count) + ','
+                + JsonRaw('parameter', SheetParamJson(Target, TargetIndex));
+        End
+        Else
+        Begin
+            If Not SheetParamRemovable(SysFlag, State) Then
+            Begin
+                If SameText(OldName, 'Rule') Then
+                    Problem := 'the Rule of the sheet itself is a system parameter that Altium '
+                        + 'makes again on the next load; set its value back to * to clear the rule'
+                Else
+                    Problem := '"' + OldName + '" is a system parameter: Altium makes it again '
+                        + 'on the next load, with the value *, so removing it only loses its '
+                        + 'value; set its value instead';
+                Result := BuildErrorResponse(RequestId, 'PROTECTED', Problem + '. Nothing was changed.');
+                Exit;
+            End;
+            Before := SheetParamJson(Target, TargetIndex);
+            SchBeginEdit(SchDoc, '');
+            Try
+                SchDoc.RemoveSchObject(Target);
+            Finally
+                SchEndEdit(SchDoc, 'Edit');
+            End;
+            After := SheetParamCount(SchDoc);
+            Applied := After < Count;
+            If Not Applied Then
+                Note := 'the parameter is still on the sheet after it was removed';
+            Data := JsonStr('action', 'remove') + ','
+                + JsonBool('removed', Applied) + ','
+                + JsonBool('applied', Applied) + ','
+                + JsonInt('count', After) + ','
+                + JsonRaw('parameter', Before);
+        End;
+    End;
+
+    { THE SHEET IS ONLY MARKED, NOT WRITTEN, as for set_document_parameter: a  }
+    { save (app_save_all, proj_save) writes it.                                 }
+    If SchDoc <> Nil Then MarkDocDirtyByPath(DocPath);
+    Try SchDoc.GraphicallyInvalidate; Except End;
+    If Note <> '' Then Data := Data + ',' + JsonStr('note', Note);
+    Result := BuildSuccessResponse(RequestId, JsonObj(Data + ','
+        + JsonStr('file_path', DocPath) + ','
+        + JsonBool('saved', False) + ','
+        + JsonBool('pending_save', True)));
 End;
 
 {..............................................................................}
@@ -11771,6 +13612,14 @@ Begin
     If Result <> '' Then Exit;
     Result := BoardTypeScopeError(RequestId, Scope, ScopeType, ObjTypeStr, 'counted');
     If Result <> '' Then Exit;
+    { A lib_component scope, @N included, puts that symbol and part on    }
+    { screen, so the count below reads the part asked for.               }
+    If Not ApplyLibComponentScope(ScopeType, ScopePath) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NOT_FOUND',
+            'Library component not found in active library: ' + ScopePath);
+        Exit;
+    End;
 
     ObjTypeInt := ObjectTypeFromString(ObjTypeStr);
     If ObjTypeInt = -1 Then
@@ -15631,11 +17480,13 @@ Var
     NewObj : ISch_GraphicalObject;
     ActiveDoc : ISch_Document;
     ContainerStr : String;
-    FailuresJson, ItemReason, UnsupportedProp : String;
-    FirstFailure : Boolean;
+    FailuresJson, ItemReason, UnsupportedProp, ProblemsJson, Diag : String;
+    FirstFailure, LibTouched : Boolean;
 Begin
     ResetPropertyDiag(0);
     SchDoc := Nil;
+    SchLib := Nil;
+    LibTouched := False;
     Operations := ExtractJsonValue(Params, 'operations');
     If Operations = '' Then
     Begin
@@ -15649,6 +17500,7 @@ Begin
     ActiveDoc := SchServer.GetCurrentSchDocument;
     Remaining := Operations;
     FailuresJson := '';
+    ProblemsJson := '';
     FirstFailure := True;
 
     If ActiveDoc <> Nil Then
@@ -15670,7 +17522,16 @@ Begin
             If ContainerStr = '' Then ContainerStr := 'document';
 
             ObjTypeInt := ObjectTypeFromString(ObjTypeStr);
-            If ObjTypeInt = -1 Then
+            { A create goes on the document in front, as obj_create says. A }
+            { scope naming another document was read and dropped, so the    }
+            { object went on whichever sheet was in front and the reply     }
+            { did not say so; it is refused instead.                        }
+            If LowerCase(Trim(Scope)) <> 'active_doc' Then
+            Begin
+                Inc(Failed);
+                ItemReason := 'SCOPE_NOT_SUPPORTED';
+            End
+            Else If ObjTypeInt = -1 Then
             Begin
                 Inc(Failed);
                 ItemReason := 'INVALID_TYPE';
@@ -15705,8 +17566,11 @@ Begin
                                 Component := SchLib.CurrentSchComponent;
                                 If Component <> Nil Then
                                 Begin
-                                    Component.AddSchObject(NewObj);
-                                    SchRegisterObject(Component, NewObj);
+                                    { Through the library, as Gen_CreateObject. }
+                                    If Pos('OwnerPartId=', PropsStr) = 0 Then
+                                        SetOwnerPart(NewObj, Component);
+                                    AddLibSymbolPrim(SchLib, Component, NewObj);
+                                    LibTouched := True;
                                     Inc(Created);
                                 End
                                 Else
@@ -15738,6 +17602,17 @@ Begin
                                 SchRegisterObject(SchDoc, NewObj);
                                 Inc(Created);
                             End;
+                        End;
+
+                        { Placed, with a property it did not take: say which. }
+                        Diag := RenderPropertyDiagJson(0);
+                        If (ItemReason = '') And ((Pos('"unknown_count":0,', Diag) = 0)
+                            Or (Pos('"failed_count":0,', Diag) = 0)) Then
+                        Begin
+                            If ProblemsJson <> '' Then ProblemsJson := ProblemsJson + ',';
+                            ProblemsJson := ProblemsJson + '{"index":' + IntToStr(OpCount - 1)
+                                + ',"object_type":"' + EscapeJsonString(ObjTypeStr)
+                                + '","properties":' + Diag + '}';
                         End;
                     End;
                 End;
@@ -15773,11 +17648,17 @@ Begin
       the file and still listed as violations until the project was
       reopened. }
     If SchDoc <> Nil Then MarkDocDirtyByPath(SchDoc.DocumentName);
+    If LibTouched Then
+    Begin
+        MarkLibDirty(SchLib);
+        Try SchLib.GraphicallyInvalidate; Except End;
+    End;
     Result := BuildSuccessResponse(RequestId,
         '{"created":' + IntToStr(Created) +
         ',"failed":' + IntToStr(Failed) +
         ',"total":' + IntToStr(OpCount) +
-        ',"failures":[' + FailuresJson + ']}');
+        ',"failures":[' + FailuresJson + ']' +
+        ',"property_problems":[' + ProblemsJson + ']}');
 End;
 
 {..............................................................................}
@@ -15791,7 +17672,7 @@ Var
     Operations, Remaining : String;
     OpCount, OpsRun, OpsPartial, OpMatched, TotalMatched : Integer;
     Op, Scope, ObjTypeStr, FilterStr, ScopeType, ScopePath : String;
-    OpResult, Note, ResultsJson : String;
+    OpResult, Note, ResultsJson, Kept : String;
     ObjTypeInt : Integer;
     IsPcb : Boolean;
 Begin
@@ -15865,10 +17746,19 @@ Begin
               read matched on a failure too, or the reply says nothing was
               deleted and the caller repeats it. }
             OpMatched := StrToIntDef(JsonValueAnywhere(OpResult, 'matched'), 0);
+            { Sheet system parameters the filter met and the delete left in }
+            { place: named, so the operation does not read as a plain      }
+            { failure or as nothing matched.                                }
+            Kept := DeleteKeptText(0);
             If Pos('"partial":true', OpResult) > 0 Then
             Begin
                 Note := 'partial: ' + JsonValueAnywhere(OpResult, 'delete_error');
+                If Kept <> '' Then Note := Note + '; kept system parameters: ' + Kept;
                 Inc(OpsPartial);
+            End
+            Else If Kept <> '' Then
+            Begin
+                Note := 'kept system parameters: ' + Kept;
             End
             Else If Pos('"success":false', OpResult) > 0 Then
             Begin
@@ -20114,6 +22004,7 @@ Begin
         'add_sheet':        Result := Gen_AddSheet(Params, RequestId);
         'delete_sheet':     Result := Gen_DeleteSheet(Params, RequestId);
         'zoom_to_xy':       Result := Gen_ZoomToXY(Params, RequestId);
+        'zoom_to_object':   Result := Gen_ZoomToObject(Params, RequestId);
         'switch_view':      Result := Gen_SwitchView(Params, RequestId);
         'measure_distance': Result := Gen_MeasureDistance(Params, RequestId);
         'get_erc_violations': Result := Gen_GetErcViolations(Params, RequestId);
@@ -20135,6 +22026,7 @@ Begin
         'place_sheet_entry': Result := Gen_PlaceSheetEntry(Params, RequestId);
         'place_bus_entry':   Result := Gen_PlaceBusEntry(Params, RequestId);
         'get_harness':       Result := Gen_GetHarness(Params, RequestId);
+        'get_active_net':    Result := Gen_GetActiveNet(Params, RequestId);
         'place_harness_connectors': Result := Gen_PlaceHarnessConnectors(Params, RequestId);
         'place_harness_wires': Result := Gen_PlaceHarnessWires(Params, RequestId);
         'set_sheet_size':    Result := Gen_SetSheetSize(Params, RequestId);
@@ -20150,6 +22042,7 @@ Begin
         'place_port':       Result := Gen_PlacePort(Params, RequestId);
         'place_power_port': Result := Gen_PlacePowerPort(Params, RequestId);
         'get_sheet_parameters': Result := Gen_GetSheetParameters(Params, RequestId);
+        'sheet_parameters': Result := Gen_SheetParameters(Params, RequestId);
         'copy_objects':     Result := Gen_CopyObjects(Params, RequestId);
         'get_object_count': Result := Gen_GetObjectCount(Params, RequestId);
         'place_no_erc':     Result := Gen_PlaceNoERC(Params, RequestId);

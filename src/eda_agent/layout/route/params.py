@@ -30,6 +30,12 @@ from .grid import EDGE, KEEPOUT, NETLESS, NONE
 
 OBSTACLE_KINDS = ("pad", "track", "via", "region")
 
+#: A pad on no net that a clearance rule names (Name = 'U5-12') is an
+#: owner of its own, under this prefix and its name, so the rule is judged
+#: with that name. Sharing the one netless owner, the pad would be judged
+#: nameless and keep the rule's far-side gap from pins on its own side.
+PAD_OWNER = "\x00pad:"
+
 #: Row offset: owner id -> row index. Ids run from KEEPOUT (-2) upwards;
 #: NONE (-9) is folded onto its own slot.
 _OFFSET = 3
@@ -75,6 +81,10 @@ class RouteRules:
     def facts(self, net: str, kind: str, polygon: bool = False, layer: str = "",
               comp: str = "", smd: bool = False) -> ObjectFacts:
         rs = self.rules
+        if net.startswith(PAD_OWNER):
+            name = net[len(PAD_OWNER):]
+            return ObjectFacts(kind, "", frozenset(), layer, comp or name.rsplit("-", 1)[0],
+                               polygon, smd, "", name)
         return ObjectFacts(kind, net, rs.net_classes.get(net, frozenset()), layer,
                            comp, polygon, smd, rs.diff_pair_of.get(net, ""))
 
@@ -190,8 +200,11 @@ class RouteRules:
 
     def width(self, net: str, pads=(), cap: bool = True) -> float:
         """The rule's preferred width, but never wider than the narrowest
-        pad the net lands on (unless ``cap`` is False: the router then
-        necks down at that pad alone), nor narrower than the rule's minimum.
+        pad the net lands on, nor narrower than the rule's minimum. With
+        ``cap`` False the router necks down at the narrow pads alone, and
+        the net is held to its widest pad instead: one fine-pitch pin does
+        not make a supply net thin, and a rule that prefers its maximum
+        does not lay a track wider than anything it joins.
 
         A rule's preferred width is not always a width anyone routes: a
         rule can prefer its maximum, far wider than the board is routed
@@ -206,8 +219,8 @@ class RouteRules:
         w = self.rules.width(self.facts(net, "track"))
         width = w.get("preferred") or w.get("min") or 6.0
         sizes = [min(c.w, c.h) for p in pads for c in p.copper if min(c.w, c.h) > 0]
-        if sizes and cap:
-            width = min(width, min(sizes))
+        if sizes:
+            width = min(width, min(sizes) if cap else max(sizes))
         if w.get("min"):
             width = max(width, w["min"])
         return width

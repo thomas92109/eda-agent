@@ -90,6 +90,29 @@ def items_from_file(inline: Optional[list], file: str, key: str
     return data, None
 
 
+def _map_summary(reply: Any) -> Any:
+    """A geometry-map reply cut down to its counts: per kind with entries,
+    what matched and what did not (with a few samples when something did
+    not), and the apply pass without its per-kind table."""
+    if not isinstance(reply, dict) or "match" not in reply:
+        return reply
+    out = {k: reply[k] for k in ("board", "dry_run", "success", "error", "out_of_range")
+           if k in reply}
+    match = {}
+    for kind, rep in reply["match"].items():
+        if not isinstance(rep, dict) or not rep.get("entries"):
+            continue
+        row = {k: rep.get(k, 0) for k in ("entries", "matched", "unmatched",
+                                          "ambiguous", "refused")}
+        if rep.get("samples") and row["matched"] != row["entries"]:
+            row["samples"] = rep["samples"][:5]
+        match[kind] = row
+    out["match"] = match
+    if isinstance(reply.get("apply"), dict):
+        out["apply"] = {k: v for k, v in reply["apply"].items() if k != "by_kind"}
+    return out
+
+
 #: pcb_physical_stack's dielectric_type numbers as the Layer Stack Manager
 #: names them.
 _DIELECTRIC_KIND = {1: "core", 2: "prepreg", 3: "solder_mask"}
@@ -717,13 +740,28 @@ def _scope_refusal(expr: str, **extra: Any) -> Optional[dict[str, Any]]:
             "suggested_scope": fixed, **extra}
 
 
+#: A Matched Lengths rule's two modes. MEASURED (AD 25.8): the rule's four
+#: check flags are one choice in Altium -- the two nets of each pair, or
+#: the pairs, xSignals and other nets of the scope against each other.
+#: Issue #381.
+MATCH_MODES = ("group", "within_pair")
+
+#: The relief angles a Polygon Connect rule takes, in degrees. Altium keeps
+#: them as two enum values (45 is 0, 90 is 1).
+RELIEF_ANGLES = (45, 90)
+
+
 def create_rule_params(name: str, rule_type: str = "clearance", value: float = 10,
                        max_value: Optional[float] = None,
                        favored_value: Optional[float] = None,
                        max_uncoupled_length: Optional[float] = None, scope: str = "",
                        net_scope: str = "different_nets", allowed: Optional[bool] = None,
-                       connect_style: str = "direct") -> dict[str, Any]:
-    """pcb.create_design_rule's request, or a refusal (which has no name)."""
+                       connect_style: str = "direct",
+                       match_mode: Optional[str] = None) -> dict[str, Any]:
+    """pcb.create_design_rule's request, or a refusal (which has no name).
+
+    ``match_mode`` is a Matched Lengths rule's mode, "group" or
+    "within_pair"; None keeps Altium's default (group)."""
     if scope:
         refusal = _scope_refusal(scope, created=False)
         if refusal:
@@ -748,6 +786,17 @@ def create_rule_params(name: str, rule_type: str = "clearance", value: float = 1
         "flight_time_rising": ("max_flight_time_ns", None),
         "flight_time_falling": ("max_flight_time_ns", None),
     }.get(rule_type)
+    if match_mode is not None and rule_type != "matched_lengths":
+        return {"ok": False, "reason": "match_mode is for a matched_lengths rule"}
+    if rule_type == "matched_lengths":
+        if value <= 0:
+            return {"ok": False, "reason": "matched_lengths takes a tolerance more than 0 mils"}
+        params["matched_tolerance_mils"] = str(value)
+        if match_mode is not None:
+            if match_mode not in MATCH_MODES:
+                return {"ok": False, "reason": "match_mode is "
+                        + " or ".join(repr(m) for m in MATCH_MODES)}
+            params["matched_mode"] = match_mode
     if limit_keys:
         if value <= 0 and rule_type != "length":
             return {"ok": False, "reason": f"{rule_type} takes a value more than 0"}
@@ -1437,18 +1486,20 @@ def register_pcb_tools(mcp):
     @mcp.tool()
     async def pcb_create_net_class(
         name: str,
-        nets: str,
+        nets: str | list[str],
     ) -> dict[str, Any]:
         """Create a net class (or add nets to an existing one) on the active PCB.
 
         Args:
             name: Name for the net class (e.g., "PowerNets", "HighSpeed")
-            nets: Comma-separated list of net names to add
+            nets: Net names to add, as a list or comma-separated
                   (e.g., "VCC,GND,3V3")
 
         Returns:
             Dictionary with class_name, class_created (bool), nets_added count
         """
+        if isinstance(nets, (list, tuple)):
+            nets = ",".join(str(n).strip() for n in nets)
         bridge = get_bridge()
         result = await bridge.send_command_async(
             "pcb.create_net_class",
@@ -1506,8 +1557,9 @@ def register_pcb_tools(mcp):
         """
         encoded = _encode_bindings_param(bindings)
         if not encoded:
-            return {"error": "No valid bindings (need designator + pin "
-                    "+ net)", "bound": 0}
+            keys = sorted({k for b in bindings or [] if isinstance(b, dict) for k in b})
+            return {"error": "No valid bindings: each needs designator, pin and net"
+                    + (f" (given {', '.join(keys)})" if keys else ""), "bound": 0}
         bridge = get_bridge()
         return await bridge.send_command_async(
             "pcb.bind_pad_nets", {"bindings": encoded}
@@ -3300,6 +3352,8 @@ def register_pcb_tools(mcp):
         use_solder_mask: Optional[bool] = None,
         mask_between_mils: Optional[float] = None,
         mask_on_top_mils: Optional[float] = None,
+        top_reference: str = "",
+        bottom_reference: str = "",
     ) -> dict[str, Any]:
         """Read, or set, one impedance profile's settings on one layer:
         whether it applies there, the trace width (locked, or worked out by
@@ -3310,6 +3364,9 @@ def register_pcb_tools(mcp):
         Args:
             profile: The profile's name.
             layer: The copper layer's name.
+            top_reference, bottom_reference: The layers the solver takes
+                as the trace's return above and below it ("none" clears
+                one), as on a stack whose ground is a poured signal layer.
 
         A layer the profile does not hold yet is added to it
         (``layer_added``); it starts disabled with no width until Altium's
@@ -3322,6 +3379,10 @@ def register_pcb_tools(mcp):
         if not profile.strip() or not layer.strip():
             return {"ok": False, "reason": "profile and layer are required"}
         params: dict[str, Any] = {"profile": profile.strip(), "layer": layer.strip()}
+        for key, value in (("top_reference", top_reference),
+                           ("bottom_reference", bottom_reference)):
+            if value.strip():
+                params[key] = value.strip()
         for key, value in (("enabled", enabled), ("width_locked", width_locked),
                            ("gap_locked", gap_locked), ("use_solder_mask", use_solder_mask)):
             if value is not None:
@@ -4554,6 +4615,7 @@ def register_pcb_tools(mcp):
     async def pcb_cleanup_tracks(
         mode: str = "slivers",
         min_length_mils: float = 1,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Tidy stray track geometry: delete slivers and/or merge collinear runs.
 
@@ -4568,19 +4630,108 @@ def register_pcb_tools(mcp):
           safe to run on routed copper without breaking connectivity.
         - "both": slivers pass, then merge pass.
 
+        A straight chain of any number of tracks becomes one track. Free
+        tracks on every layer are taken; a footprint's own, a pour's and a
+        dimension's are not. The whole change is one edit in Altium.
+        Stepped runs are pcb_tidy_tracks' work, not this tool's.
+
         Args:
             mode: "slivers", "merge", or "both" (default "slivers").
             min_length_mils: Sliver threshold (default 1).
+            dry_run: Work the change out and match it to the board
+                without writing it.
 
         Returns:
-            {"slivers_deleted", "merged", "mode"}.
+            {"slivers_deleted", "merged", "mode", "tracks" (looked at),
+            "joints_kept" (straight joints left alone, by why: junction,
+            pad, via, arc, third_track, net_unknown), "map" (what was
+            matched and applied)}.
         """
+        import asyncio
+        from pathlib import Path
+
+        from ..config import get_config
+        from ..geometry_map import COORD_PER_MIL, _norm_layer, parse_dump
+        from ..layout import cleanup
+        from ..layout.read_altium import board_stamp, read_live_board
+
+        if mode not in ("slivers", "merge", "both"):
+            return {"success": False, "error": "mode is slivers, merge or both"}
         bridge = get_bridge()
-        return await bridge.send_command_async(
-            "pcb.cleanup_tracks",
-            {"mode": mode, "min_length_mils": str(min_length_mils)},
-            timeout=120.0,
-        )
+        stamp = await asyncio.to_thread(
+            board_stamp, lambda cmd, params: bridge.send_command(cmd, params, timeout=60.0))
+        board_path = str((stamp or {}).get("file") or "")
+        if not board_path:
+            return {"success": False, "error": "NO_PCB: no board is in front"}
+        workspace = Path(bridge.config.workspace_dir)
+        dump_path = workspace / "cleanup_tracks_dump.tsv"
+        dumped = await bridge.send_command_async(
+            "pcb.dump_free_primitives",
+            {"out_path": str(dump_path), "board_path": board_path, "kinds": "track"},
+            timeout=_GEOMETRY_MAP_TIMEOUT)
+        if not isinstance(dumped, dict) or "tracks" not in dumped:
+            return dumped
+        import locale
+        dump = parse_dump(dump_path.read_text(
+            encoding=locale.getpreferredencoding(False), errors="replace"))
+
+        # A net is known for copper only, from the board read; a merge
+        # needs it, a sliver does not.
+        nets: dict[tuple, Optional[str]] = {}
+        block = None
+        others: list = []
+        copper: set[str] = set()
+        if mode != "slivers":
+            try:
+                board = await asyncio.to_thread(read_live_board, board_path)
+            except Exception as exc:  # noqa: BLE001 - reported to the caller
+                return {"success": False, "error": f"board read failed: {exc}"}
+            copper = {_norm_layer(n) for n in board.copper_layers()}
+            for t in board.tracks:
+                if t.comp:
+                    others.append(cleanup.Piece(_norm_layer(t.layer), t.x1, t.y1,
+                                                t.x2, t.y2, t.width, t.net))
+                    continue
+                key = (_norm_layer(t.layer),
+                       frozenset(((round(t.x1, 2), round(t.y1, 2)),
+                                  (round(t.x2, 2), round(t.y2, 2)))))
+                # Two tracks on the same ends with different nets: not known.
+                nets[key] = t.net if nets.get(key, t.net) == t.net else None
+            found = cleanup.blockers(board)
+
+            def block(layer, s):
+                return found(names.get(layer, layer), s)
+            names = {_norm_layer(n): n for n in board.copper_layers()}
+
+        pieces = []
+        for _ord, lyr, w, x1, y1, x2, y2 in dump.tracks:
+            layer = _norm_layer(dump.layers.get(lyr, str(lyr)))
+            ends = [v / COORD_PER_MIL for v in (x1, y1, x2, y2)]
+            net: Optional[str] = ""
+            if layer in copper:
+                net = nets.get((layer, frozenset(((round(ends[0], 2), round(ends[1], 2)),
+                                                  (round(ends[2], 2), round(ends[3], 2))))))
+            pieces.append(cleanup.Piece(layer, *ends, w / COORD_PER_MIL, net))
+        todo = cleanup.plan(pieces, mode, float(min_length_mils), block, others)
+        out: dict[str, Any] = {
+            "slivers_deleted": len(todo.slivers), "merged": todo.merged, "mode": mode,
+            "tracks": len(pieces), "joints_kept": todo.kept_joints, "dry_run": dry_run}
+        if not todo.slivers and not todo.merges:
+            return out
+
+        def key(t):
+            return [t.x1, t.y1, t.x2, t.y2]
+        geometry_map = {
+            "tracks": [{"layer": t.layer, "width": t.width, "key": key(t), "new": new}
+                       for t, new, _gone in todo.merges],
+            "delete": [{"kind": "track", "layer": t.layer, "width": t.width, "key": key(t)}
+                       for t in todo.slivers + [g for _t, _n, gone in todo.merges for g in gone]]}
+        map_path = get_config().workspace_dir / "cleanup_tracks_map.json"
+        map_path.write_text(json.dumps(geometry_map), encoding="utf-8")
+        out["map"] = _map_summary(await pcb_apply_geometry_map(
+            map_path=str(map_path), board_path=board_path, kinds="track",
+            dry_run=dry_run, repour=False))
+        return out
 
     @mcp.tool()
     async def pcb_unroute(
@@ -5903,7 +6054,7 @@ def register_pcb_tools(mcp):
                           | {"kind": "polygon", "layer", "key_first": [vx,vy]}],
              "create":   [{"kind": "track"|"arc", "layer", "width",
                            "geom": [x1,y1,x2,y2] | [cx,cy,r,start,end],
-                           "net"?, "keepout"? (default true on KeepOutLayer)}
+                           "net"?, "keepout"? (default true on KeepOutLayer), "stub"?}
                           | {"kind": "region", "layer", "contour": [[x,y],...],
                            "net"?, "teardrop"?, "keepout"?}
                           | {"kind": "via", "x", "y", "size", "hole", "net"?}
@@ -5991,6 +6142,21 @@ def register_pcb_tools(mcp):
             return {"success": False, "error": f"could not read the map: {e}"}
         if not isinstance(geometry_map, dict):
             return {"success": False, "error": "the map must be a JSON object"}
+        from ..layout import staircase
+        new_tracks = [
+            {"x1": c["geom"][0], "y1": c["geom"][1], "x2": c["geom"][2], "y2": c["geom"][3],
+             "width": c.get("width", 10), "layer": c.get("layer", ""), "net": c.get("net", ""),
+             "stub": c.get("stub", False)}
+            for c in geometry_map.get("create") or []
+            if isinstance(c, dict) and c.get("kind") == "track"
+            and isinstance(c.get("geom"), list) and len(c["geom"]) == 4
+            and str(c.get("net") or "").strip()]
+        stairs = staircase.find(new_tracks)
+        if stairs["staircase_count"]:
+            return staircase.refusal(stairs, "The map's create list")
+        shorts = staircase.short(new_tracks)
+        if shorts["short_track_count"]:
+            return staircase.short_refusal(shorts, "The map's create list")
 
         bridge = get_bridge()
         workspace = Path(bridge.config.workspace_dir)
@@ -6076,7 +6242,8 @@ def register_pcb_tools(mcp):
         axis, crosses no other pad of its net, keeps every join it had, and
         clears every other net, the board edge and keep-outs by the board's
         rules. A run is changed only when it gets shorter, or as short with
-        fewer bends. Footprint tracks and arcs are left as they are. Altium's
+        fewer bends. The board's pcb_route_brief holds too: its areas,
+        spacings and barriers, and each net's region and keep-outs. Footprint tracks and arcs are left as they are. Altium's
         own Gloss is pcb_gloss.
 
         Args:
@@ -6087,8 +6254,8 @@ def register_pcb_tools(mcp):
 
         Returns:
             ``gloss`` (runs, relaid, length and bends before and after,
-            nets), ``removed`` and ``added`` track counts, and the
-            geometry-map reply (``match``, and ``apply`` when written).
+            nets), ``removed`` and ``added`` track counts, and ``map``:
+            what matched on the board and, when written, what was applied.
         """
         import asyncio
         import json
@@ -6103,13 +6270,26 @@ def register_pcb_tools(mcp):
             return {"error": str(exc)}
         except Exception as exc:  # noqa: BLE001 - reported to the caller
             return {"error": f"board read failed: {exc}"}
+        # The board's routing brief holds here as it does for the router:
+        # its spacings, barriers and areas, and each net's region and
+        # keep-outs.
+        from ..layout.route import brief as brief_mod
+        brief = brief_mod.load(board_path)
+        fences = {n: (e.region, e.keep_out) for n, e in brief.of.items()
+                  if e.region or e.keep_out}
         before = list(board.tracks)
-        report = await asyncio.to_thread(gloss, board, None, nets, layers)
+        report = await asyncio.to_thread(
+            gloss, board, None, nets, layers, spacing=brief.spacing_pairs(board),
+            barriers=brief.barrier_sides(board), areas=brief.areas, fences=fences)
         now = {id(t) for t in board.tracks}
         was = {id(t) for t in before}
         removed = [t for t in before if id(t) not in now]
         added = [t for t in board.tracks if id(t) not in was]
-        out: dict[str, Any] = {"gloss": report.as_dict(), "removed": len(removed),
+        told = report.as_dict()
+        # A whole board's net names are a long list: the count and the first few.
+        told["net_count"] = len(told["nets"])
+        told["nets"] = told["nets"][:25]
+        out: dict[str, Any] = {"gloss": told, "removed": len(removed),
                                "added": len(added)}
         if not removed:
             return {**out, "dry_run": dry_run}
@@ -6120,9 +6300,9 @@ def register_pcb_tools(mcp):
                         "geom": [t.x1, t.y1, t.x2, t.y2], "net": t.net} for t in added]}
         map_path = get_config().workspace_dir / "tidy_tracks_map.json"
         map_path.write_text(json.dumps(geometry_map), encoding="utf-8")
-        out["map"] = await pcb_apply_geometry_map(
+        out["map"] = _map_summary(await pcb_apply_geometry_map(
             map_path=str(map_path), board_path=board_path, kinds="track",
-            dry_run=dry_run, repour=False)
+            dry_run=dry_run, repour=False))
         return out
 
     @mcp.tool()
@@ -7652,8 +7832,10 @@ def register_pcb_tools(mcp):
                              min_radius: Optional[float] = None,
                              max_radius: Optional[float] = None,
                              start_angle: Optional[float] = None,
-                             end_angle: Optional[float] = None) -> dict[str, Any]:
-        """Add a cartesian or polar grid for one area, or read the grid at a point.
+                             end_angle: Optional[float] = None,
+                             width: Optional[float] = None,
+                             height: Optional[float] = None) -> dict[str, Any]:
+        """Add a cartesian or polar grid for one area, list or delete grids, or read the grid at a point.
 
         A polar grid places parts on circles and spokes about a centre, as
         on a round board; a cartesian grid can be rotated. A local grid
@@ -7661,17 +7843,28 @@ def register_pcb_tools(mcp):
 
         Args:
             action: ``add_cartesian``, ``add_polar``, ``at`` (the grid that
-                applies at x, y) or ``delete_all`` (every user grid).
-            x, y: The grid origin (the centre of a polar grid), absolute mils.
-            name: The grid's name.
-            step_x, step_y, rotation: Cartesian steps in mils and its angle.
+                applies at x, y), ``list`` (every grid), ``delete`` (the
+                grids named ``name``) or ``delete_all`` (every user grid).
+            x, y: The grid origin (the centre of a polar grid), absolute.
+            name: The grid's name. A new grid is stored with its kind at
+                the end, _cart or _pol; list and delete take the name with
+                or without it. A grid without the tag (made in Altium) is
+                listed with kind unknown and without steps or extent.
+            step_x, step_y, rotation: Cartesian steps and its angle.
+            width, height: How far a cartesian grid reaches from its
+                origin in each direction (one quadrant's size).
             angular_step, radial_step, min_radius, max_radius,
-            start_angle, end_angle: Polar degrees and mils.
+            start_angle, end_angle: Polar angles in degrees, the step and
+                radii as lengths.
         """
-        if action not in ("add_cartesian", "add_polar", "at", "delete_all"):
-            return {"ok": False, "reason": "action is add_cartesian, add_polar, at or delete_all"}
+        actions = ("add_cartesian", "add_polar", "at", "list", "delete", "delete_all")
+        if action not in actions:
+            return {"ok": False, "reason": f"action is {', '.join(actions)}"}
+        if action == "delete" and not name.strip():
+            return {"ok": False, "reason": "delete needs the grid's name; list names them"}
         params = {"action": action, "x": str(x), "y": str(y), "name": name}
         for key, value in (("step_x", step_x), ("step_y", step_y), ("rotation", rotation),
+                           ("width", width), ("height", height),
                            ("angular_step", angular_step), ("radial_step", radial_step),
                            ("min_radius", min_radius), ("max_radius", max_radius),
                            ("start_angle", start_angle), ("end_angle", end_angle)):
@@ -7883,7 +8076,8 @@ def register_pcb_tools(mcp):
 
         Valid names include MidLayer1..MidLayer30 (signal layers) and
         InternalPlane1..InternalPlane16 (power / ground planes). Top / Bottom
-        are always present, they cannot be added. With ``above`` or
+        are always present, they cannot be added; a layer already in the
+        stack is refused (ALREADY_IN_STACK) and nothing is saved. With ``above`` or
         ``below`` (a layer already in the stack) it goes in at that place;
         otherwise Altium chooses.
 
@@ -8762,7 +8956,8 @@ def register_pcb_tools(mcp):
                 rule stays 3.937), layer (default "TopLayer"; "current" =
                 the editor's current layer, see pcb_layer_view),
                 net_name (optional, empty = no net; a net the board does
-                not have skips the track)
+                not have skips the track), stub (true marks a track
+                shorter than its width as a real stub into a pad or via)
             board_path: The board to place on, taken by its path and
                 refused when it is not open; empty acts on the board in
                 front, which another session can change between calls.
@@ -8782,11 +8977,24 @@ def register_pcb_tools(mcp):
             (tracks not placed because both ends are the same point),
             "unknown_layers" and "unknown_nets" naming what did not
             resolve, and, when any track took "current", "current_layer"
-            and "on_current_layer".
+            and "on_current_layer". Nothing is placed, with error
+            STAIRCASE_TRACKS or SHORT_TRACKS, when the tracks on a net
+            hold a run drawn as a chain of tiny steps, or a track shorter
+            than its own width that is not marked a stub.
         """
         tracks, refusal = items_from_file(tracks, file, "tracks")
         if refusal:
             return refusal
+        from ..layout import staircase
+        # Routing is judged by its shape; a drawing with no net (a curve
+        # on the overlay, a dot) is not.
+        routed = [t for t in tracks if str(t.get("net_name") or "").strip()]
+        stairs = staircase.find(routed)
+        if stairs["staircase_count"]:
+            return staircase.refusal(stairs, "The list")
+        shorts = staircase.short(routed)
+        if shorts["short_track_count"]:
+            return staircase.short_refusal(shorts, "The list")
         parts = []
         for t in tracks:
             x1 = _mils(t["x1"])
@@ -8830,19 +9038,36 @@ def register_pcb_tools(mcp):
         Returns:
             Dictionary with "placed" and "failed" counts, "unknown_layers"
             naming any layer pair and "unknown_nets" any net that did not
-            resolve; a via on an unknown net is not placed.
+            resolve; a via on an unknown net is not placed. Error BAD_VIA,
+            with nothing placed, when an entry has a key that is not read
+            or a hole that is not smaller than its pad.
         """
         vias, refusal = items_from_file(vias, file, "vias")
         if refusal:
             return refusal
         parts = []
-        for v in vias:
+        known = {"x", "y", "size", "hole_size", "size_mm", "hole_size_mm",
+                 "low_layer", "high_layer", "net"}
+        for n, v in enumerate(vias):
+            strange = sorted(set(v) - known)
+            if strange:
+                return {"success": False, "error": "BAD_VIA",
+                        "reason": f"via {n} has {', '.join(strange)}, which is not read; a "
+                                  f"via takes {', '.join(sorted(known))}. Nothing was placed."}
             size = v.get("size", 50)
             hole = v.get("hole_size", 28)
             if v.get("size_mm") is not None:
                 size = float(v["size_mm"]) * MILS_PER_MM
             if v.get("hole_size_mm") is not None:
                 hole = float(v["hole_size_mm"]) * MILS_PER_MM
+            try:
+                sized = 0 < float(hole) < float(size)
+            except (TypeError, ValueError):
+                sized = False
+            if not sized:
+                return {"success": False, "error": "BAD_VIA",
+                        "reason": f"via {n} has size {size} and hole {hole}: the hole must "
+                                  "be above 0 and smaller than the pad. Nothing was placed."}
             parts.append(",".join([
                 _mils(v["x"]), _mils(v["y"]),
                 _mils(size), _mils(hole),
@@ -9083,6 +9308,7 @@ def register_pcb_tools(mcp):
         frame_height: float = 0,
         inverted: bool | None = None,
         margin: float | None = None,
+        mirror: bool | None = None,
     ) -> dict[str, Any]:
         """Place a text string on the active PCB.
 
@@ -9119,12 +9345,17 @@ def register_pcb_tools(mcp):
                 labels). On a justified text the filled box is the frame,
                 so frame_width / frame_height make the label larger.
             margin: Inverted margin in mils, the minimum fill round the text.
+            mirror: None mirrors a text on a bottom layer (BottomOverlay,
+                BottomLayer, BottomSolder, BottomPaste), as Altium's Place
+                String does, so it reads right from below. True / False
+                force it (True for a bottom mechanical layer). The text
+                keeps the box it has unmirrored, so x / y mean the same.
 
         Returns:
             Dictionary with placed text properties as read back from the
             placed text: height, stroke, kind, font_id, font_name, bold,
-            italic, multiline, justification, frame, inverted, margin,
-            location (the frame's corner) and bounds.
+            italic, mirror, multiline, justification, frame, inverted,
+            margin, location (the frame's corner) and bounds.
         """
         bridge = get_bridge()
         params: dict[str, Any] = {
@@ -9143,7 +9374,7 @@ def register_pcb_tools(mcp):
             if value:
                 params[name] = value
         for name, flag in (("bold", bold), ("italic", italic),
-                           ("inverted", inverted)):
+                           ("inverted", inverted), ("mirror", mirror)):
             if flag is not None:
                 params[name] = "true" if flag else "false"
         for name, mils in (("frame_width", frame_width),
@@ -9224,12 +9455,13 @@ def register_pcb_tools(mcp):
         rule_type: str = "clearance",
         value: float = 10,
         max_value: Optional[float] = None,
-        favored_value: Optional[int] = None,
+        favored_value: Optional[float] = None,
         max_uncoupled_length: Optional[int] = None,
         scope: str = "",
         net_scope: str = "different_nets",
         allowed: Optional[bool] = None,
         connect_style: str = "direct",
+        match_mode: Optional[str] = None,
     ) -> dict[str, Any]:
         """Create a new design rule on the active PCB.
 
@@ -9252,7 +9484,9 @@ def register_pcb_tools(mcp):
                 "flight_time_rising" / "flight_time_falling" (value =
                 max flight time in ns). These four read their limits back
                 in ``limits``; change them later with
-                pcb_set_rule_properties.
+                pcb_set_rule_properties. "matched_lengths" (value =
+                tolerance in mils; scope a net / pair / xSignal class)
+                reads its settings back in ``settings``.
             value: Primary value in mils (the MIN for ranged kinds).
             max_value: MAX for ranged kinds (default 5x value).
             favored_value: Preferred value (default value).
@@ -9268,6 +9502,9 @@ def register_pcb_tools(mcp):
                 "same_net"; ignored by pair, mask and via-in-pad rules.
             allowed: vias_under_smd only: False forbids via-in-pad.
                 Omitted means True, Altium's default.
+            match_mode: matched_lengths only: "group" (the pairs,
+                xSignals and nets in scope against each other, Altium's
+                default) or "within_pair" (the two nets of each pair).
 
         Returns:
             Dictionary with created rule details.
@@ -9278,7 +9515,7 @@ def register_pcb_tools(mcp):
         """
         params = create_rule_params(
             name, rule_type, value, max_value, favored_value, max_uncoupled_length,
-            scope, net_scope, allowed, connect_style)
+            scope, net_scope, allowed, connect_style, match_mode)
         if "name" not in params:
             return params
         return await _rule_edit("pcb_create_design_rule", params,
@@ -11167,6 +11404,7 @@ def register_pcb_tools(mcp):
         scope1: str | None = None,
         scope2: str | None = None,
         comment: str | None = None,
+        priority: int | None = None,
         gap_mils: int | None = None,
         gap_mm: float | None = None,
         min_width_mils: float | None = None,
@@ -11226,6 +11464,8 @@ def register_pcb_tools(mcp):
         min_signal_impedance_ohms: float | None = None,
         max_signal_impedance_ohms: float | None = None,
         max_flight_time_ns: float | None = None,
+        matched_tolerance_mils: float | None = None,
+        matched_mode: str | None = None,
     ) -> dict[str, Any]:
         """Update metadata AND constraint values of a named PCB design rule.
 
@@ -11238,8 +11478,8 @@ def register_pcb_tools(mcp):
         fields, checked as a set (min <= preferred <= max, diameter >
         hole). Writes are read back: ``gap_written``, ``via_sizes_written``
         and ``properties_updated`` count only what took. A template-mode
-        via rule keeps its templates (``via_note``). Priority cannot be
-        changed from a script; reorder rules in Altium's rules editor.
+        via rule keeps its templates (``via_note``). Rules keep their
+        places (``priority_kept``); ``priority`` (1 = first) moves this one.
 
         Args:
             name: Rule name to update.
@@ -11249,12 +11489,9 @@ def register_pcb_tools(mcp):
                 (``"IsPad And (HoleSize > 3)"``) or joined with ``&&``;
                 an unbracketed one is refused before anything is sent.
             comment: Free-form comment.
-            gap_mils: Clearance gap, or the sliver width for a
-                MinimumSolderMaskSliver rule. Applies to every kind
-                listed above.
+            gap_mils: Clearance gap (a sliver rule: the sliver width).
             min_width_mils / max_width_mils / favored_width_mils:
-                Width constraint values (applied to every layer); decimals
-                allowed. The *_mm forms are exact (0.09 mm is 3.543 mil).
+                Width values, every layer; decimals allowed. The *_mm forms are exact (0.09 mm is 3.543 mil).
                 On a Differential Pairs Routing rule (kind 51) they set the
                 pair's track widths.
             dp_min_gap_mils / dp_max_gap_mils / dp_preferred_gap_mils and
@@ -11278,7 +11515,9 @@ def register_pcb_tools(mcp):
                 a Fanout Control rule.
             width_impedance_driven, width_min_impedance /
                 width_max_impedance / width_preferred_impedance (ohms) and
-                check_connected_copper: a Width rule.
+                check_connected_copper: a Width rule;
+                matched_tolerance_mils, matched_mode ("group" or
+                "within_pair"): a Matched Lengths rule.
                 These settings are read back in ``settings``; any that did
                 not take is in ``settings_not_applied``. A setting for a
                 rule of another kind is refused.
@@ -11286,7 +11525,7 @@ def register_pcb_tools(mcp):
                 (kind 6) rule: "relief", "direct" or "none". Confirmed from
                 the rule's own descriptor (``connect_style_confirmed``).
             relief_width_mils / relief_width_mm, air_gap_mils / air_gap_mm,
-                entries (2 or 4), relief_angle (45 or 90, polygon only),
+                entries (2 or 4), relief_angle (45 or 90 degrees, polygon only),
                 relief_expansion_mils (plane only): the relief's settings.
             min_hole_size_mils / max_hole_size_mils: HoleSize
                 constraint limits.
@@ -11303,7 +11542,7 @@ def register_pcb_tools(mcp):
                 grid_mils, grid_tolerance_mils, min_spacing_mils,
                 body_clearance_mils, edge_clearance_mils (0 or more) and
                 under_component, use_grid (True / False). Read back in
-                ``settings`` like the settings above.
+                ``settings``.
 
         Returns:
             Dict with name, rule_kind, and properties_updated count.
@@ -11313,6 +11552,11 @@ def register_pcb_tools(mcp):
             if refusal:
                 return refusal
         params: dict[str, Any] = {"name": name}
+        if priority is not None:
+            if isinstance(priority, bool) or not isinstance(priority, int) or priority < 1:
+                return {"ok": False, "reason": "priority counts from 1 (1 = first of its kind)",
+                        "properties_updated": 0}
+            params["priority"] = str(priority)
         for key, value in [
             ("scope1", scope1),
             ("scope2", scope2),
@@ -11371,6 +11615,7 @@ def register_pcb_tools(mcp):
             ("min_signal_impedance_ohms", min_signal_impedance_ohms),
             ("max_signal_impedance_ohms", max_signal_impedance_ohms),
             ("max_flight_time_ns", max_flight_time_ns),
+            ("matched_tolerance_mils", matched_tolerance_mils),
         ]:
             if value is not None:
                 params[key] = str(value)
@@ -11391,6 +11636,19 @@ def register_pcb_tools(mcp):
                     "min_length_mils", "max_length_mils"):
             if key in params and float(params[key]) < 0:
                 return {"ok": False, "reason": f"{key} is 0 or more"}
+        if "matched_tolerance_mils" in params and float(params["matched_tolerance_mils"]) <= 0:
+            return {"ok": False, "reason": "matched_tolerance_mils is more than 0"}
+        # Altium stores the relief angle as one of two values; any other
+        # number written there corrupts the rule.
+        if relief_angle is not None:
+            if isinstance(relief_angle, bool) or relief_angle not in RELIEF_ANGLES:
+                return {"ok": False, "reason": "relief_angle is 45 or 90 (degrees)"}
+            params["relief_angle"] = str(int(relief_angle))
+        if matched_mode is not None:
+            if matched_mode not in MATCH_MODES:
+                return {"ok": False, "reason": "matched_mode is "
+                        + " or ".join(repr(m) for m in MATCH_MODES)}
+            params["matched_mode"] = matched_mode
         for key, value in (("width_impedance_driven", width_impedance_driven),
                            ("check_connected_copper", check_connected_copper)):
             if value is not None:
@@ -11417,8 +11675,26 @@ def register_pcb_tools(mcp):
             return {"ok": False, "reason": "give at least one rule property to change",
                     "properties_updated": 0}
 
-        return await _rule_edit("pcb_set_rule_properties", params,
-                                "pcb.set_rule_properties", params)
+        result = await _rule_edit("pcb_set_rule_properties", params,
+                                  "pcb.set_rule_properties", params)
+        if (relief_angle is not None and isinstance(result, dict)
+                and result.get("relief_angle_confirmed") is False):
+            result["ok"] = False
+            result["reason"] = (
+                f"relief_angle {int(relief_angle)} was written but the rule does not "
+                "read it back; its descriptor is in connect_descriptor")
+        if isinstance(result, dict) and priority is None:
+            # An edit that reorders rules changes which one applies.
+            moved = [c for c in result.get("rule_changes") or []
+                     if isinstance(c, dict) and c.get("change") == "priority"]
+            if moved:
+                result["priority_warning"] = (
+                    "the edit changed the order of rules: " + ", ".join(
+                        f"{c.get('rule')} {c.get('before')} -> {c.get('after')}"
+                        for c in moved)
+                    + ". The rule that applies may have changed; check it "
+                    "with pcb_find_dominant_rule.")
+        return result
 
     @mcp.tool()
     async def pcb_place_embedded_board(

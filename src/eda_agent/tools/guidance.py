@@ -355,6 +355,38 @@ _RECIPES: tuple[dict[str, Any], ...] = (
             "Preview, read the PNG, fix, then draw on a fresh sheet."),
     },
     {
+        "task": "Draw an arc, circle, ellipse, bezier, arrow or picture "
+                "on a sheet or symbol",
+        "keywords": ("arc", "circle", "ellipse", "elliptical", "bezier",
+                     "curve", "polyline", "arrow", "arrowhead", "image",
+                     "picture", "graphic", "shape"),
+        "when": (("elliptical",), ("ellipse",), ("bezier",), ("arrowhead",),
+                 ("draw", "arc"), ("draw", "circle"), ("draw", "curve"),
+                 ("polyline", "arrow"), ("line", "arrow"),
+                 ("place", "picture"), ("embed", "image")),
+        "document_kind": "any",
+        "backends": ("altium",),
+        "use": ["obj_create", "obj_query", "obj_modify"],
+        "avoid": [
+            ("lib_add_symbol_arc", "draws circular arcs in a symbol only; "
+                                   "obj_create draws every shape, on a "
+                                   "sheet or (container=component) in "
+                                   "the symbol on screen"),
+        ],
+        "note": (
+            "obj_create with object_type sch_arc, elliptical_arc, ellipse, "
+            "bezier, polyline or image. Properties in mils and degrees: "
+            "Location.X / .Y (the centre of an arc or ellipse), Radius, "
+            "SecondaryRadius (the Y radius), StartAngle, EndAngle; "
+            "Vertices for a polyline (2 points or more) or bezier "
+            "(4, 7, 10 ... points); "
+            "StartLineShape / EndLineShape (Arrow, Solid Arrow, Tail, "
+            "Solid Tail, Circle, Square) and LineShapeSize on a polyline; "
+            "FileName then EmbedImage, KeepAspect, Corner.X / .Y on an "
+            "image. The reply's properties block names any value not kept. "
+            "Many shapes: obj_create items, one undo step."),
+    },
+    {
         "task": "Delete an object placed on a schematic",
         "keywords": ("delete", "text", "frame", "textframe", "note",
                      "label", "wire", "junction", "rectangle", "image",
@@ -690,8 +722,8 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "document_kind": "board",
         "backends": ("altium",),
         "use": ["pcb_route_brief", "pcb_route_round", "design_job_result",
-                "pcb_route_simulate", "pcb_autoroute_apply", "pcb_move_components",
-                "pcb_unroute"],
+                "pcb_route_simulate", "pcb_autoroute_apply", "pcb_route_review",
+                "pcb_move_components", "pcb_unroute"],
         "avoid": [
             ("pcb_autoroute", "one run for the whole board decides every net "
                               "itself and gives no advice on the nets it "
@@ -711,7 +743,21 @@ _RECIPES: tuple[dict[str, Any], ...] = (
             "when the user specifically asks for it and has set \"Altium "
             "autorouter\" to Allowed on the Config tab. "
             "You decide how the board is routed; the router does the "
-            "mechanical work and obeys. pcb_route_brief with no changes "
+            "mechanical work and obeys, and lays nothing you have not "
+            "decided: every net needs an entry with its layers and the "
+            "reason first (one entry for a group of plain nets), with the "
+            "route you want in mind, confirmed in a later call with what "
+            "you verified on the board for each net against the facts "
+            "the reply gives (to_confirm); a read lists the undecided ones. "
+            "Plan the board before the first round, never hand it over "
+            "to be routed whole. Layers decide return paths: an inner "
+            "plane is routed on only if an entry names its layer, so keep "
+            "the planes next to the outer layers whole and give a middle "
+            "ground or a supply layer first (summary.plane_declined says "
+            "what one would close). On two layers, route on the side "
+            "facing the solid pour, without vias where a net fits; the "
+            "parts' pads cut the pour on their own side. "
+            "pcb_route_brief with no changes "
             "lists the critical nets (pairs, clocks, switching nodes, "
             "high-current paths, antenna feeds) and what to read for "
             "each: read the datasheet's layout section and the "
@@ -749,7 +795,10 @@ _RECIPES: tuple[dict[str, Any], ...] = (
             "pcb_autoroute_apply refuses while a finding is unanswered: "
             "route again, or accept each with its reason (and evidence, "
             "a simulation's result, where one decides it). A route you "
-            "draw yourself is kept by every later round. The user's "
+            "draw yourself is kept by every later round; pcb_route_review "
+            "measures it against the brief the same way (current against "
+            "IPC-2221, loops, decoupling, spacing, shape), so check your "
+            "own copper with it before going on. The user's "
             "Routing discipline on the Config tab can make the brief and "
             "the findings advisory or off; replies then carry "
             "routing_discipline. Only the user changes it."),
@@ -777,8 +826,9 @@ _RECIPES: tuple[dict[str, Any], ...] = (
             "and a chosen gap. pcb_create_diff_pair names the pair; "
             "pcb_create_design_rule rule_type differential_pairs with scope "
             "InDifferentialPair('<name>') sets the gap, and "
-            "pcb_set_rule_properties its widths. pcb_autoroute routes the pair "
-            "first, coupled at that width and gap, and reports it under "
+            "pcb_set_rule_properties its widths. Once its pcb_route_brief "
+            "entry decides it (layers, impedance, source), pcb_autoroute "
+            "routes the pair first, coupled at that width and gap, and reports it under "
             "pairs (length, skew); a pair it reports with a note was routed "
             "at defaults, not to an impedance. Keep a solid ground plane "
             "beside it: each pair's ``reference`` names the plane next to its "
@@ -997,15 +1047,35 @@ _RECIPES: tuple[dict[str, Any], ...] = (
             "(Altium's numbers); TextFormat, TextPrefix, TextSuffix."),
     },
     {
-        "task": "Set a schematic sheet's reference zones, margin or border",
+        "task": ("Set a schematic sheet's reference zones and where they are "
+                 "counted from, margin, border, colours or document font"),
         "keywords": ("zones", "zone", "margin", "border", "sheet",
-                     "template", "graphics"),
-        "when": (("sheet", "zone"), ("sheet", "margin"), ("sheet", "border")),
+                     "template", "graphics", "origin"),
+        "when": (("sheet", "zone"), ("sheet", "margin"), ("sheet", "border"),
+                 ("sheet", "colour"), ("sheet", "color"), ("sheet", "font"),
+                 ("document", "font"), ("zone", "origin")),
         "document_kind": "schematic",
         "backends": ("altium",),
         "use": ["sch_set_sheet_options", "sch_set_sheet_size"],
         "avoid": [],
-        "note": "sch_set_sheet_options with no arguments reads the settings.",
+        "note": ("sch_set_sheet_options with no arguments reads the settings. "
+                 "The document font takes a font id from obj_get_font_id."),
+    },
+    {
+        "task": "Read or change a schematic sheet's own title block fields and sheet rules",
+        "keywords": ("title", "block", "titleblock", "revision", "author"),
+        "when": (("sheet", "parameter"), ("title", "block"), ("sheet", "rule"),
+                 ("document", "parameter")),
+        "document_kind": "schematic",
+        "backends": ("altium",),
+        "use": ["sch_sheet_parameters", "proj_set_document_parameter"],
+        "avoid": [],
+        "note": (
+            "sch_sheet_parameters action=list gives each parameter's index; "
+            "a name that repeats is set or removed by index. A sheet rule is "
+            "a parameter named Rule: add it with rule={\"RULEKIND\": ...}. "
+            "System parameters (Title, Author ...) take a value but are not "
+            "removed. Save the sheet afterwards."),
     },
     {
         "task": "Give a library symbol aliases (other part names)",
@@ -1438,20 +1508,27 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "task": "Reorder a project's documents or add library search paths",
         "keywords": ("order", "reorder", "document", "sheet", "search",
                      "path", "port", "entry", "names", "identifier",
-                     "scope", "hierarchy", "output"),
+                     "scope", "hierarchy", "output", "class", "generation",
+                     "single", "numbering"),
         "when": (("reorder",), ("search", "path"), ("document", "order"),
                  ("port", "net", "names"), ("net", "identifier", "scope"),
-                 ("output", "path")),
+                 ("output", "path"), ("class", "generation"),
+                 ("single", "pin", "nets"), ("sheet", "numbering"),
+                 ("remove", "project", "parameter")),
         "document_kind": "project",
         "backends": ("altium",),
-        "use": ["proj_project_setup", "proj_save", "proj_get_options"],
+        "use": ["proj_project_setup", "proj_save", "proj_get_options",
+                "proj_remove_parameter"],
         "avoid": [("proj_set_parameter", "makes a user parameter of that "
                                          "name; the option does not change")],
         "note": ("proj_project_setup also sets the net identifier scope "
                  "(hierarchy_mode: automatic, flat, hierarchical, global, "
                  "strict_hierarchical), the output path, sheet numbers on "
-                 "local net names and the pin swap options. Changes stay in "
-                 "memory until proj_save."),
+                 "local net names, the pin swap options, single pin nets, "
+                 "automatic sheet numbering and class generation (project "
+                 "wide and per sheet). Changes stay in memory until "
+                 "proj_save. proj_remove_parameter removes a project "
+                 "parameter."),
     },
     {
         "task": "Show pad and via net names, single layer mode or highlighting on boards",

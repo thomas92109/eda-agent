@@ -818,62 +818,6 @@ Begin
         ));
 End;
 
-{..............................................................................}
-{ PCB_GetRuleProperties - Read properties of a design rule.                     }
-{                                                                               }
-{ Constraint values (Gap, MinWidth, MinHoleSize, impedance, etc.) are NOT       }
-{ properties of the base IPCB_Rule interface, they live on the per-kind        }
-{ subtypes (IPCB_ClearanceConstraint, IPCB_MaxMinWidthConstraint, etc.). The    }
-{ kind-specific Pascal constants are not declared in every Altium build, so     }
-{ accessing them directly compiles in some versions and crashes others with     }
-{ "Undeclared identifier" errors that Try/Except cannot catch.                  }
-{                                                                               }
-{ Rule.Descriptor is a stable, documented string property on every IPCB_Rule    }
-{ subtype that already contains all constraint values in human-readable form,   }
-{ e.g. "Width Constraint (Min=0.18mm) (Max=0.19mm) (Preferred=0.185mm)".        }
-{ Callers that need parsed values can split the descriptor, far safer than    }
-{ dispatching on RuleKind to typed subtype access in script.                    }
-{..............................................................................}
-
-Function PCB_GetRuleProperties(Params : String; RequestId : String) : String;
-Var
-    Board : IPCB_Board;
-    Rule : IPCB_Rule;
-    RuleName, GapField : String;
-Begin
-    Board := GetPCBBoardAnywhere(0);
-    If Board = Nil Then
-    Begin
-        Result := BuildErrorResponse(RequestId, 'NO_PCB', 'No PCB document is active');
-        Exit;
-    End;
-
-    RuleName := ExtractJsonValue(Params, 'name');
-    If RuleName = '' Then
-    Begin
-        Result := BuildErrorResponse(RequestId, 'MISSING_PARAM', '"name" parameter is required');
-        Exit;
-    End;
-
-    Rule := PCB_FindRuleByName(Board, RuleName);
-    If Rule = Nil Then
-    Begin
-        Result := BuildErrorResponse(RequestId, 'NOT_FOUND', 'Rule not found: ' + RuleName);
-        Exit;
-    End;
-
-    GapField := ClearanceGapMM(Board, RuleName);
-    If GapField <> '' Then GapField := ',"gap_mm":' + GapField;
-
-    Result := BuildSuccessResponse(RequestId,
-        '{"name":"' + EscapeJsonString(Rule.Name) + '",'
-        + '"rule_kind":' + IntToStr(Rule.RuleKind) + ','
-        + '"enabled":' + BoolToJsonStr(Rule.Enabled) + ','
-        + '"priority":' + IntToStr(Rule.Priority) + ','
-        + '"descriptor":"' + EscapeJsonString(Rule.Descriptor) + '"'
-        + GapField + '}');
-End;
-
 { MORE RULE SETTINGS, by rule kind: Width (2) impedance limits and the      }
 { connected-copper check, Height (50) limits, Component Clearance           }
 { (24) vertical gap, distance display and check mode, Routing Corners (10)  }
@@ -1098,6 +1042,130 @@ Begin
     Finally
         Board.BoardIterator_Destroy(Iter);
     End;
+End;
+
+Function MatchedAsked(Params : String) : Boolean;
+Begin
+    Result := (ExtractJsonValue(Params, 'matched_tolerance_mils') <> '')
+        Or (ExtractJsonValue(Params, 'matched_mode') <> '');
+End;
+
+{ A Matched Lengths rule, kind 4 (eRule_MatchedLengths, written as a       }
+{ number like the other kinds in this file): its tolerance and its mode.   }
+{ MEASURED on AD 25.8: the rule holds four check flags but Altium keeps    }
+{ them as ONE two-way choice. CheckNetsInDiffPair on turns the other three }
+{ off (match the two nets of each pair); off turns all three on (match the  }
+{ pairs, the xSignals and the other nets of the scope against each other,   }
+{ the default). A write to one of the other three changes nothing. So the  }
+{ mode is written through CheckNetsInDiffPair alone and all four are       }
+{ reported as read back. UseDelayUnits is reported so a rule set to delay  }
+{ in the rules editor is not read as mils by mistake.                       }
+Function RuleExtrasMatched(Board : IPCB_Board; RuleName, Params : String; Var Missed : String) : String;
+Var
+    Iter : IPCB_BoardIterator;
+    R : IPCB_MatchedNetLengthsConstraint;
+    TolS, ModeS, ModeNow : String;
+Begin
+    Result := '';
+    TolS := ExtractJsonValue(Params, 'matched_tolerance_mils');
+    ModeS := LowerCase(ExtractJsonValue(Params, 'matched_mode'));
+    Iter := Board.BoardIterator_Create;
+    Try
+        Iter.AddFilter_ObjectSet(MkSet(eRuleObject));
+        Iter.AddFilter_IPCB_LayerSet(LayerSet.AllLayers);
+        Iter.AddFilter_Method(eProcessAll);
+        R := Iter.FirstPCBObject;
+        While R <> Nil Do
+        Begin
+            If (R.RuleKind = 4) And (R.Name = RuleName) Then
+            Begin
+                If TolS <> '' Then
+                Begin
+                    R.Tolerance := MilsToCoordF(StrToFloatDef(TolS, 0));
+                    If Not RuleMilsTook(R.Tolerance, TolS) Then Missed := Missed + '"matched_tolerance_mils",';
+                End;
+                If ModeS <> '' Then
+                Begin
+                    R.CheckNetsInDiffPair := (ModeS = 'within_pair');
+                    If R.CheckNetsInDiffPair <> (ModeS = 'within_pair') Then Missed := Missed + '"matched_mode",';
+                End;
+                If R.CheckNetsInDiffPair Then ModeNow := 'within_pair' Else ModeNow := 'group';
+                Result := '"matched_tolerance_mils":' + FloatToJsonStr(CoordToMilsF(R.Tolerance))
+                    + ',"matched_mode":"' + ModeNow + '"'
+                    + ',"checks":{"within_pair":' + BoolToJsonStr(R.CheckNetsInDiffPair)
+                    + ',"pair_to_pair":' + BoolToJsonStr(R.CheckDiffPairVsDiffPair)
+                    + ',"xsignals":' + BoolToJsonStr(R.CheckBetweenXSignals)
+                    + ',"other_objects":' + BoolToJsonStr(R.CheckOtherElectricalObjects) + '}'
+                    + ',"matched_use_delay_units":' + BoolToJsonStr(R.UseDelayUnits);
+                Break;
+            End;
+            R := Iter.NextPCBObject;
+        End;
+    Finally
+        Board.BoardIterator_Destroy(Iter);
+    End;
+End;
+
+{..............................................................................}
+{ PCB_GetRuleProperties - Read properties of a design rule.                     }
+{                                                                               }
+{ Constraint values (Gap, MinWidth, MinHoleSize, impedance, etc.) are NOT       }
+{ properties of the base IPCB_Rule interface, they live on the per-kind        }
+{ subtypes (IPCB_ClearanceConstraint, IPCB_MaxMinWidthConstraint, etc.). The    }
+{ kind-specific Pascal constants are not declared in every Altium build, so     }
+{ accessing them directly compiles in some versions and crashes others with     }
+{ "Undeclared identifier" errors that Try/Except cannot catch.                  }
+{                                                                               }
+{ Rule.Descriptor is a stable, documented string property on every IPCB_Rule    }
+{ subtype that already contains all constraint values in human-readable form,   }
+{ e.g. "Width Constraint (Min=0.18mm) (Max=0.19mm) (Preferred=0.185mm)".        }
+{ Callers that need parsed values can split the descriptor, far safer than    }
+{ dispatching on RuleKind to typed subtype access in script.                    }
+{..............................................................................}
+
+Function PCB_GetRuleProperties(Params : String; RequestId : String) : String;
+Var
+    Board : IPCB_Board;
+    Rule : IPCB_Rule;
+    RuleName, GapField, MatchedField, MatchedMissed : String;
+Begin
+    Board := GetPCBBoardAnywhere(0);
+    If Board = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_PCB', 'No PCB document is active');
+        Exit;
+    End;
+
+    RuleName := ExtractJsonValue(Params, 'name');
+    If RuleName = '' Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'MISSING_PARAM', '"name" parameter is required');
+        Exit;
+    End;
+
+    Rule := PCB_FindRuleByName(Board, RuleName);
+    If Rule = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NOT_FOUND', 'Rule not found: ' + RuleName);
+        Exit;
+    End;
+
+    GapField := ClearanceGapMM(Board, RuleName);
+    If GapField <> '' Then GapField := ',"gap_mm":' + GapField;
+    If Rule.RuleKind = 4 Then
+    Begin
+        MatchedMissed := '';
+        MatchedField := RuleExtrasMatched(Board, RuleName, '', MatchedMissed);
+        If MatchedField <> '' Then GapField := GapField + ',"settings":{' + MatchedField + '}';
+    End;
+
+    Result := BuildSuccessResponse(RequestId,
+        '{"name":"' + EscapeJsonString(Rule.Name) + '",'
+        + '"rule_kind":' + IntToStr(Rule.RuleKind) + ','
+        + '"enabled":' + BoolToJsonStr(Rule.Enabled) + ','
+        + '"priority":' + IntToStr(Rule.Priority) + ','
+        + '"descriptor":"' + EscapeJsonString(Rule.Descriptor) + '"'
+        + GapField + '}');
 End;
 
 Function RuleExtrasFanout(Board : IPCB_Board; RuleName, StyleS, DirS, BgaDirS, BgaViaS, GridS : String; Var Missed : String) : String;
@@ -1448,20 +1516,234 @@ Begin
             + Missed + '"';
 End;
 
+{ A Polygon Connect relief angle in degrees as the TPolygonReliefAngle value }
+{ SetState_PolygonReliefAngle takes: 45 is ePolygonReliefAngle_45 (0), 90 is }
+{ ePolygonReliefAngle_90 (1). Anything else is -1 and is refused. The setter }
+{ does not take degrees: 45 written as a value leaves the rule reading       }
+{ "Relief Angle=Polygon" and 90 leaves it with an empty descriptor.         }
+Function PolygonReliefAngleNo(Degrees : String) : Integer;
+Var
+    T : String;
+Begin
+    Result := -1;
+    T := Trim(Degrees);
+    If T = '45' Then Result := 0
+    Else If T = '90' Then Result := 1;
+End;
+
+{..............................................................................}
+{ RULE PRIORITIES. Editing a rule moves it to priority 1 of its kind: the     }
+{ PCBM_BeginModify / PCBM_EndModify pair alone does it, with nothing          }
+{ written (measured on AD 25.8.1). Rule.Priority is a read-only function, but }
+{ every rule carries a stored sort key: Rule.SetState_Priority writes it and  }
+{ Board.SortRulesByPriority re-orders ALL rules of ALL kinds by it. The sort  }
+{ does not renumber the keys and does not keep equal keys in their order, and }
+{ a rule whose place has drifted from its key goes back to the key, so the    }
+{ key of EVERY rule is written before the sort, each from its own place. The  }
+{ order is what Rule.Priority then reads, what decides the dominant rule and  }
+{ what the save writes; it was kept over save and reopen.                     }
+{..............................................................................}
+
+{ RulePriorityAsked - the priority asked for: 0 when none was given, -1 when   }
+{ the text is not a whole number from 1 to 9999. Checked by its characters    }
+{ first: StrToInt raises on a number past 32 bits.                            }
+Function RulePriorityAsked(V : String) : Integer;
+Var
+    I : Integer;
+    C : String;
+Begin
+    Result := 0;
+    If V = '' Then Exit;
+    Result := -1;
+    If Length(V) > 4 Then Exit;
+    For I := 1 To Length(V) Do
+    Begin
+        C := Copy(V, I, 1);
+        If (C < '0') Or (C > '9') Then Exit;
+    End;
+    Result := StrToInt(V);
+    If Result < 1 Then Result := -1;
+End;
+
+{ RulePriorityRecord - every rule's name, kind and place, in walk order.       }
+Procedure RulePriorityRecord(Board : IPCB_Board; Names, Kinds, Places : TStringList);
+Var
+    Iter : IPCB_BoardIterator;
+    Rule : IPCB_Rule;
+    K, P : Integer;
+Begin
+    Iter := Board.BoardIterator_Create;
+    Try
+        Iter.AddFilter_ObjectSet(MkSet(eRuleObject));
+        Iter.AddFilter_IPCB_LayerSet(LayerSet.AllLayers);
+        Iter.AddFilter_Method(eProcessAll);
+        Rule := Iter.FirstPCBObject;
+        While Rule <> Nil Do
+        Begin
+            K := -1;
+            P := 0;
+            Try K := Rule.RuleKind; Except K := -1; End;
+            Try P := Rule.Priority; Except P := 0; End;
+            Names.Add(Rule.Name);
+            Kinds.Add(IntToStr(K));
+            Places.Add(IntToStr(P));
+            Rule := Iter.NextPCBObject;
+        End;
+    Finally
+        Board.BoardIterator_Destroy(Iter);
+    End;
+End;
+
+{ RulePriorityWanted - the place each recorded rule should end up in: its own,  }
+{ except that the rule named MoveName goes to MoveTo (1 = first) within its     }
+{ kind and the rules of that kind it passes move one place. MoveTo 0 = nothing  }
+{ moves. Returns '' or why MoveTo cannot be had.                                 }
+Function RulePriorityWanted(Names, Kinds, Places, Wanted : TStringList;
+    MoveName : String; MoveTo : Integer) : String;
+Var
+    I, M, From, Count, P : Integer;
+Begin
+    Result := '';
+    For I := 0 To Places.Count - 1 Do
+        Wanted.Add(Places.Strings[I]);
+    If MoveTo <= 0 Then Exit;
+    M := Names.IndexOf(MoveName);
+    If M < 0 Then
+    Begin
+        Result := 'the rule was not among the rules read';
+        Exit;
+    End;
+    Count := 0;
+    For I := 0 To Kinds.Count - 1 Do
+        If Kinds.Strings[I] = Kinds.Strings[M] Then Inc(Count);
+    If MoveTo > Count Then
+    Begin
+        Result := 'priority ' + IntToStr(MoveTo) + ' is past the last place: '
+            + 'this kind has ' + IntToStr(Count) + ' rule(s)';
+        Exit;
+    End;
+    From := StrToInt(Places.Strings[M]);
+    For I := 0 To Places.Count - 1 Do
+    Begin
+        If (I <> M) And (Kinds.Strings[I] = Kinds.Strings[M]) Then
+        Begin
+            P := StrToInt(Places.Strings[I]);
+            If (From < MoveTo) And (P > From) And (P <= MoveTo) Then
+                P := P - 1
+            Else If (From > MoveTo) And (P >= MoveTo) And (P < From) Then
+                P := P + 1;
+            Wanted.Strings[I] := IntToStr(P);
+        End;
+    End;
+    Wanted.Strings[M] := IntToStr(MoveTo);
+End;
+
+{ RulePriorityOff - how many recorded rules are not at their wanted place;     }
+{ OffNames names the first ten.                                                 }
+Function RulePriorityOff(Board : IPCB_Board; Names, Wanted : TStringList;
+    Var OffNames : String) : Integer;
+Var
+    Iter : IPCB_BoardIterator;
+    Rule : IPCB_Rule;
+    Idx, P : Integer;
+Begin
+    Result := 0;
+    OffNames := '';
+    Iter := Board.BoardIterator_Create;
+    Try
+        Iter.AddFilter_ObjectSet(MkSet(eRuleObject));
+        Iter.AddFilter_IPCB_LayerSet(LayerSet.AllLayers);
+        Iter.AddFilter_Method(eProcessAll);
+        Rule := Iter.FirstPCBObject;
+        While Rule <> Nil Do
+        Begin
+            Idx := Names.IndexOf(Rule.Name);
+            If Idx >= 0 Then
+            Begin
+                P := -1;
+                Try P := Rule.Priority; Except P := -1; End;
+                If IntToStr(P) <> Wanted.Strings[Idx] Then
+                Begin
+                    Inc(Result);
+                    If Result <= 10 Then
+                    Begin
+                        If OffNames <> '' Then OffNames := OffNames + ', ';
+                        OffNames := OffNames + Rule.Name;
+                    End;
+                End;
+            End;
+            Rule := Iter.NextPCBObject;
+        End;
+    Finally
+        Board.BoardIterator_Destroy(Iter);
+    End;
+End;
+
+{ RulePriorityWrite - the stored sort key of every recorded rule, of every     }
+{ kind, set to its wanted place, ready for one SortRulesByPriority.            }
+Procedure RulePriorityWrite(Board : IPCB_Board; Names, Wanted : TStringList);
+Var
+    Iter : IPCB_BoardIterator;
+    Rule : IPCB_Rule;
+    Idx : Integer;
+Begin
+    Iter := Board.BoardIterator_Create;
+    Try
+        Iter.AddFilter_ObjectSet(MkSet(eRuleObject));
+        Iter.AddFilter_IPCB_LayerSet(LayerSet.AllLayers);
+        Iter.AddFilter_Method(eProcessAll);
+        Rule := Iter.FirstPCBObject;
+        While Rule <> Nil Do
+        Begin
+            Idx := Names.IndexOf(Rule.Name);
+            If Idx >= 0 Then
+                Rule.SetState_Priority(StrToInt(Wanted.Strings[Idx]));
+            Rule := Iter.NextPCBObject;
+        End;
+    Finally
+        Board.BoardIterator_Destroy(Iter);
+    End;
+End;
+
+{ RulePriorityDone - puts every recorded rule at its wanted place, frees the   }
+{ four lists, and returns the reply members: priority_kept (every rule at its   }
+{ place afterwards), places_restored (rules that were off it before the sort)   }
+{ and, when some still are, priority_off. Nothing is written when every rule    }
+{ is already in place.                                                           }
+Function RulePriorityDone(Board : IPCB_Board; Names, Kinds, Places, Wanted : TStringList) : String;
+Var
+    Moved, Off : Integer;
+    OffNames : String;
+Begin
+    OffNames := '';
+    Moved := RulePriorityOff(Board, Names, Wanted, OffNames);
+    Off := 0;
+    If Moved > 0 Then
+    Begin
+        RulePriorityWrite(Board, Names, Wanted);
+        Board.SortRulesByPriority;
+        Off := RulePriorityOff(Board, Names, Wanted, OffNames);
+    End;
+    Result := ',"priority_kept":' + BoolToJsonStr(Off = 0)
+        + ',"places_restored":' + IntToStr(Moved);
+    If Off > 0 Then
+        Result := Result + ',"priority_off":"' + EscapeJsonString(OffNames) + '"';
+    Names.Free;
+    Kinds.Free;
+    Places.Free;
+    Wanted.Free;
+End;
+
 {..............................................................................}
 { PCB_SetRuleProperties - Update metadata + constraint values of a rule.        }
 {                                                                               }
 { Metadata params (writable on the base IPCB_Rule reference):                   }
 {   enabled / scope1 / scope2 / comment                                          }
 {                                                                               }
-{ Priority is INTENTIONALLY not writable through this tool. Per the PCB API     }
-{ reference (pcb-api-design-objects-interfaces-reference.html:15331), IPCB_Rule }
-{ exposes `Function Priority : TRulePrecedence` as a read-only METHOD, not as   }
-{ a writable property. Assigning `Rule.Priority := N` against that function-   }
-{ kind property reference crashes the script engine at runtime with an         }
-{ unreadable error popup. There is no SetState_Priority / SetPriority method   }
-{ in the public SDK either. To change a rule's priority, use Altium's UI       }
-{ (PCB > Rules and Constraints Editor, drag-reorder the rule in its category). }
+{ Priority: Rule.Priority is a read-only function and assigning it crashes    }
+{ the script engine. Every rule keeps its place (RulePriorityRecord before the }
+{ first write, RulePriorityDone after the last), and `priority` moves the     }
+{ rule to that place within its kind; see RULE PRIORITIES above.             }
 {                                                                               }
 { Constraint params (dispatched by Rule.RuleKind, written through typed        }
 { iterator-returned locals per the ModifyWidthRules.pas reference pattern):    }
@@ -1508,7 +1790,7 @@ Var
     MinWMM, MaxWMM, FavWMM, CStyle, CWidth, CWidthMM, CGap, CGapMM, CEntries, CAngle, CExp : String;
     ConnReport, ConnProblem, Desc : String;
     WCoord : TCoord;
-    StyleNo, ConnAsked : Integer;
+    StyleNo, ConnAsked, AngleNo : Integer;
     RuleSliverIter : IPCB_MinimumSolderMaskSliverRule;
     RuleSilkMaskIter : IPCB_SilkToSolderMaskClearanceRule;
     RuleSilkSilkIter : IPCB_SilkToSilkClearanceRule;
@@ -1521,6 +1803,9 @@ Var
     GapReport, GapMMStr : String;
     L : TLayer;
     Found, GapVerified, GapKindSupported : Boolean;
+    PrioNames, PrioKinds, PrioPlaces, PrioWanted : TStringList;
+    PrioReport, PrioWhy : String;
+    MoveTo, PrioAfter : Integer;
 Begin
     Board := GetPCBBoardAnywhere(0);
     If Board = Nil Then
@@ -1551,9 +1836,36 @@ Begin
     Kind := 0;
     Try Kind := Rule.RuleKind; Except End;
 
-    { -- Metadata path: writes against the base IPCB_Rule. priority is NOT    }
-    { included, it is a read-only function and writing to it crashes the      }
-    { engine. See the docstring above for details.                            }
+    { Every rule's place, read before anything is written: the writes below  }
+    { move the rule to priority 1 of its kind, and RulePriorityDone puts     }
+    { every rule back (or this one where `priority` asks).                  }
+    MoveTo := RulePriorityAsked(ExtractJsonValue(Params, 'priority'));
+    If MoveTo < 0 Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_PRIORITY',
+            'priority is a whole number from 1 (1 = first of its kind). Nothing was written.');
+        Exit;
+    End;
+    PrioNames := TStringList.Create;
+    PrioKinds := TStringList.Create;
+    PrioPlaces := TStringList.Create;
+    PrioWanted := TStringList.Create;
+    RulePriorityRecord(Board, PrioNames, PrioKinds, PrioPlaces);
+    PrioWhy := RulePriorityWanted(PrioNames, PrioKinds, PrioPlaces, PrioWanted,
+        Rule.Name, MoveTo);
+    If PrioWhy <> '' Then
+    Begin
+        PrioNames.Free;
+        PrioKinds.Free;
+        PrioPlaces.Free;
+        PrioWanted.Free;
+        Result := BuildErrorResponse(RequestId, 'BAD_PRIORITY',
+            PrioWhy + '. Nothing was written.');
+        Exit;
+    End;
+
+    { -- Metadata path: writes against the base IPCB_Rule. Priority is not   }
+    { written here: RulePriorityDone sets it after the last write.           }
     PcbBeginEdit(0);
     Try
         PCBServer.SendMessageToRobots(Rule.I_ObjectAddress, c_Broadcast,
@@ -2071,8 +2383,12 @@ Begin
         And (Kind <> 49) Then XBad := 'fanout_* and bga_* are for a Fanout Control rule';
     If TestpointAsked(Params) And (Not IsTestpointStyleKind(Kind)) Then
         XBad := 'testpoint_* is for a Testpoint Style rule';
+    If MatchedAsked(Params) And (Kind <> 4) Then
+        XBad := 'matched_* is for a Matched Lengths rule';
     If XBad <> '' Then
     Begin
+        { The metadata above may already be written: keep every place. }
+        PrioReport := RulePriorityDone(Board, PrioNames, PrioKinds, PrioPlaces, PrioWanted);
         Result := BuildErrorResponse(RequestId, 'WRONG_RULE_KIND', XBad + '; ' + RuleName + ' is kind ' + IntToStr(Kind));
         Exit;
     End;
@@ -2090,6 +2406,8 @@ Begin
         XReport := RuleExtrasFanout(Board, RuleName, XFStyle, XFDir, XFBgaDir, XFBgaVia, XFGrid, XMissed);
     If IsTestpointStyleKind(Kind) And TestpointAsked(Params) Then
         XReport := RuleExtrasTestpoint(Board, RuleName, Params, XMissed);
+    If (Kind = 4) And MatchedAsked(Params) Then
+        XReport := RuleExtrasMatched(Board, RuleName, Params, XMissed);
     If XReport <> '' Then
     Begin
         Inc(UpdatedCount);
@@ -2168,7 +2486,9 @@ Begin
     { ALTIUM_RULE_SETTERS), so nothing is read through them. What took is  }
     { read back from the rule's Descriptor, the text Altium itself shows:  }
     { "Polygon Connect Rule(Direct Connect)..." Style numbers: 0 relief,     }
-    { 1 direct, 2 none.                                                     }
+    { 1 direct, 2 none. The relief angle goes in as its enum value, never   }
+    { as degrees (PolygonReliefAngleNo), and is read back as "Relief       }
+    { Angle=45 Angle" from the descriptor.                                  }
     ConnReport := '';
     ConnAsked := 0;
     If (CStyle <> '') Or (CWidth <> '') Or (CWidthMM <> '') Or (CGap <> '')
@@ -2190,6 +2510,10 @@ Begin
             ConnProblem := 'relief_angle is a polygon connect setting';
         If (CExp <> '') And (Kind <> 6) Then
             ConnProblem := 'relief_expansion_mils is a plane connect setting';
+        AngleNo := -1;
+        If CAngle <> '' Then AngleNo := PolygonReliefAngleNo(CAngle);
+        If (ConnProblem = '') And (CAngle <> '') And (AngleNo < 0) Then
+            ConnProblem := 'relief_angle must be 45 or 90 (degrees)';
         If ConnProblem = '' Then
         Begin
             Iter := Board.BoardIterator_Create;
@@ -2212,7 +2536,7 @@ Begin
                             If CGapMM <> '' Then Begin Inc(ConnAsked); RulePolyConn.SetState_ReliefAirGap(MMToCoord(StrToFloatDef(CGapMM, 0))); End
                             Else If CGap <> '' Then Begin Inc(ConnAsked); RulePolyConn.SetState_ReliefAirGap(MilsToCoordF(StrToFloatDef(CGap, 0))); End;
                             If CEntries <> '' Then Begin Inc(ConnAsked); RulePolyConn.SetState_ReliefEntries(StrToIntDef(CEntries, 4)); End;
-                            If CAngle <> '' Then Begin Inc(ConnAsked); RulePolyConn.SetState_PolygonReliefAngle(StrToIntDef(CAngle, 90)); End;
+                            If AngleNo >= 0 Then Begin Inc(ConnAsked); RulePolyConn.SetState_PolygonReliefAngle(AngleNo); End;
                         End;
                         If Not Found Then RulePolyConn := Iter.NextPCBObject;
                     End;
@@ -2253,6 +2577,14 @@ Begin
                     ConnReport := ConnReport + ',"connect_style_confirmed":true'
                 Else
                     ConnReport := ConnReport + ',"connect_style_confirmed":false';
+            End;
+            If AngleNo >= 0 Then
+            Begin
+                If Pos('RELIEFANGLE=' + Trim(CAngle) + 'ANGLE',
+                       UpperCase(StringReplace(Desc, ' ', '', -1))) > 0 Then
+                    ConnReport := ConnReport + ',"relief_angle_confirmed":true'
+                Else
+                    ConnReport := ConnReport + ',"relief_angle_confirmed":false';
             End;
         End
         Else
@@ -2302,12 +2634,22 @@ Begin
 
     LimitsReport := RuleLimitsReport(Board, Kind, RuleName, Params, UpdatedCount);
 
+    { Every rule back at its place, or this one at the place asked for. }
+    PrioReport := RulePriorityDone(Board, PrioNames, PrioKinds, PrioPlaces, PrioWanted);
+    If MoveTo > 0 Then
+    Begin
+        PrioAfter := -1;
+        Try PrioAfter := Rule.Priority; Except PrioAfter := -1; End;
+        PrioReport := PrioReport + ',"priority":' + IntToStr(PrioAfter)
+            + ',"priority_set":' + BoolToJsonStr(PrioAfter = MoveTo);
+    End;
+
     Result := BuildSuccessResponse(RequestId,
         '{"name":"' + EscapeJsonString(Rule.Name) + '",'
         + '"rule_kind":' + IntToStr(Kind) + ','
         + '"properties_updated":' + IntToStr(UpdatedCount)
         + GapReport + ViaReport + ConnReport + DiffReport + ImpReport + XReport
-        + LimitsReport + '}');
+        + LimitsReport + PrioReport + '}');
 End;
 
 {..............................................................................}
@@ -4495,21 +4837,26 @@ Function StitchNear(Prim : IPCB_Primitive; X, Y, Reach : TCoord) : Boolean;
 Var
     Track : IPCB_Track;
     Arc : IPCB_Arc;
-    Ax, Ay, Bx, By, Dx, Dy, L2, T, D, Half : Double;
+    Ax, Ay, Bx, By, Dx, Dy, L2, T, D, Half, Px, Py, Ex, Ey : Double;
 Begin
     Result := True;
     If Prim.ObjectId = eTrackObject Then
     Begin
         Track := Prim;
-        Ax := Track.X1; Ay := Track.Y1; Bx := Track.X2; By := Track.Y2;
+        { Reals from the first read: a coordinate is a whole number, and   }
+        { the product of two overflows past a track 4.6 mil long.          }
+        Ax := Track.X1 * 1.0; Ay := Track.Y1 * 1.0;
+        Bx := Track.X2 * 1.0; By := Track.Y2 * 1.0;
+        Px := X * 1.0; Py := Y * 1.0;
         Dx := Bx - Ax; Dy := By - Ay;
         L2 := Dx * Dx + Dy * Dy;
-        T := 0;
-        If L2 > 0 Then T := ((X - Ax) * Dx + (Y - Ay) * Dy) / L2;
-        If T < 0 Then T := 0;
-        If T > 1 Then T := 1;
-        D := Sqrt(Sqr(X - Ax - T * Dx) + Sqr(Y - Ay - T * Dy));
-        Half := Track.Width / 2;
+        T := 0.0;
+        If L2 > 0 Then T := ((Px - Ax) * Dx + (Py - Ay) * Dy) / L2;
+        If T < 0 Then T := 0.0;
+        If T > 1 Then T := 1.0;
+        Ex := Px - Ax - T * Dx; Ey := Py - Ay - T * Dy;
+        D := Sqrt(Ex * Ex + Ey * Ey);
+        Half := Track.Width / 2.0;
         Result := D < Half + Reach;
     End
     Else If Prim.ObjectId = eArcObject Then
@@ -4518,8 +4865,9 @@ Begin
         { The distance to the arc's whole circle: near the circle outside }
         { the arc's own span this errs towards a skipped point, never     }
         { towards a via in copper.                                        }
-        D := Abs(Sqrt(Sqr(X - Arc.XCenter * 1.0) + Sqr(Y - Arc.YCenter * 1.0)) - Arc.Radius);
-        Half := Arc.LineWidth / 2;
+        Ex := X * 1.0 - Arc.XCenter * 1.0; Ey := Y * 1.0 - Arc.YCenter * 1.0;
+        D := Abs(Sqrt(Ex * Ex + Ey * Ey) - Arc.Radius * 1.0);
+        Half := Arc.LineWidth / 2.0;
         Result := D < Half + Reach;
     End;
 End;
@@ -4702,7 +5050,10 @@ Begin
                             { and the arc of a round board's edge boxes the  }
                             { whole board: measure the real distance.        }
                             HasHit := StitchNear(Hit, PX, PY, ViaSize Div 2 + Clearance);
-                    Except End;
+                    Except
+                        { What could not be measured blocks the point. }
+                        HasHit := True;
+                    End;
                     Hit := SIter.NextPCBObject;
                 End;
             Finally
@@ -5082,15 +5433,11 @@ End;
 { fields: designator,x,y,rotation. Empty field = leave that property          }
 { unchanged.                                                                   }
 {                                                                              }
-{ Implementation note: the batch wraps EACH per-component edit in its own     }
-{ PCBServer.PreProcess / PostProcess pair, mirroring the singular             }
-{ PCB_MoveComponent semantics exactly. An earlier version wrapped the whole  }
-{ batch in one PreProcess block plus a final PCBM_BoardRegisteration         }
-{ broadcast; that variant crashed the script engine with "Could not convert  }
-{ variant of type (OleStr) into type (Double)" (likely an internal Altium    }
-{ event chain fires within the bulk-PostProcess sweep and chokes on a        }
-{ locale-marshalled value). The wall-time win of "one IPC round-trip"        }
-{ survives, the false win of "one PreProcess" did not.                       }
+{ The whole batch is one edit round (PreProcess / PostProcess once, one undo  }
+{ step); each part is modified inside it with its own BeginModify and        }
+{ EndModify, as a single move is. No board registration is broadcast after   }
+{ it: that broadcast after a bulk edit stopped the script engine ("Could not }
+{ convert variant of type (OleStr) into type (Double)").                     }
 {                                                                              }
 { Save runs once at the end of the whole batch.                               }
 {..............................................................................}
@@ -5134,6 +5481,9 @@ Begin
     Remaining := MovesStr;
     MovedNets := TStringList.Create;
 
+    { One edit round for every part: a round per part cost about 360 ms. }
+    PcbBeginEdit(0);
+    Try
     While Length(Remaining) > 0 Do
     Begin
         PipePos := Pos('|', Remaining);
@@ -5198,12 +5548,9 @@ Begin
         If HasY Then NewY := StrToFloatDef(YStr, 0);
         If HasRot Then NewRot := StrToFloatDef(RotStr, 0);
 
-        { Per-component PreProcess+PostProcess (same as singular). Each move   }
-        { is structurally a singular move, just inside one IPC turn.           }
-        PcbBeginEdit(0);
+        PCBServer.SendMessageToRobots(Comp.I_ObjectAddress, c_Broadcast,
+            PCBM_BeginModify, c_NoEventData);
         Try
-            PCBServer.SendMessageToRobots(Comp.I_ObjectAddress, c_Broadcast,
-                PCBM_BeginModify, c_NoEventData);
 
             { MOVED, NOT ASSIGNED, and the pour is how you find out.
               A component owns its pads. Writing Comp.x moves the
@@ -5233,10 +5580,9 @@ Begin
                     Comp.MoveByXY(DeltaX, DeltaY);
             End;
 
+        Finally
             PCBServer.SendMessageToRobots(Comp.I_ObjectAddress, c_Broadcast,
                 PCBM_EndModify, c_NoEventData);
-        Finally
-            PcbEndEdit(0);
         End;
 
         { The nets of its pads, for the ratsnest below. }
@@ -5258,6 +5604,9 @@ Begin
         End;
 
         Applied := Applied + 1;
+    End;
+    Finally
+        PcbEndEdit(0);
     End;
 
     { Measured: after a scripted move the connection lines still ran to
@@ -6118,8 +6467,41 @@ End;
 { Params: profile, layer (required); enabled, width_locked, gap_locked,       }
 { use_solder_mask ('true'/'false'); width_mils, min_width_mils,               }
 { max_width_mils, gap_mils, min_gap_mils, max_gap_mils,                       }
-{ clearance_to_plane_mils, mask_between_mils, mask_on_top_mils. Read back.    }
+{ clearance_to_plane_mils, mask_between_mils, mask_on_top_mils;              }
+{ top_reference, bottom_reference (layer names; 'none' clears one). Read back. }
 {..............................................................................}
+{ A reference layer of T by its name, '' when it has none or it cannot be     }
+{ read. The layer goes in and comes out as its ID, as CreateTraceImpedance    }
+{ takes it.                                                                  }
+Function ImpRefName(T : IPCB_TraceImpedance; Top : Boolean) : String;
+Var
+    Id : Integer;
+Begin
+    Result := '';
+    Id := 0;
+    Try
+        If Top Then Id := T.GetState_RefTopLayer Else Id := T.GetState_RefBottomLayer;
+    Except Id := 0; End;
+    If Id > 0 Then Try Result := LayerDisplayName(Id); Except Result := ''; End;
+End;
+
+{ Set a reference layer of T from Name, and say whether it reads back. }
+Function ImpSetRef(Board : IPCB_Board; T : IPCB_TraceImpedance; Top : Boolean; Name : String) : Boolean;
+Var
+    Id : TLayer;
+Begin
+    Result := False;
+    If LowerCase(Name) = 'none' Then Id := eNoLayer Else Id := ResolveLayerId(Board, Name);
+    If (Id = eNoLayer) And (LowerCase(Name) <> 'none') Then Exit;
+    Try
+        If Top Then T.SetState_RefTopLayer(Id) Else T.SetState_RefBottomLayer(Id);
+    Except Exit; End;
+    If LowerCase(Name) = 'none' Then
+        Result := ImpRefName(T, Top) = ''
+    Else
+        Result := SameText(ImpRefName(T, Top), LayerDisplayName(Id));
+End;
+
 Function ImpTraceJson(T : IPCB_TraceImpedance) : String;
 Begin
     Result := JsonBool('enabled', T.IsEnabled) + ','
@@ -6127,7 +6509,7 @@ Begin
         + JsonBool('gap_locked', T.IsTraceGapLocked) + ','
         + JsonRaw('width_mils', FloatToJsonStr(CoordToMilsF(T.TraceWidth))) + ','
         + JsonRaw('min_width_mils', FloatToJsonStr(CoordToMilsF(T.TraceMinWidth))) + ','
-        + JsonRaw('max_width_mils', FloatToJsonStr(CoordToMilsF(T.TraceMaxWidth))) + ','
+        + JsonRaw('max_width_mils', FloatToJsonStr(CoordToMilsF(T.GetState_TraceMaxWidth))) + ','
         + JsonRaw('gap_mils', FloatToJsonStr(CoordToMilsF(T.DiffPairGap))) + ','
         + JsonRaw('min_gap_mils', FloatToJsonStr(CoordToMilsF(T.GetState_DiffPairMinGap))) + ','
         + JsonRaw('max_gap_mils', FloatToJsonStr(CoordToMilsF(T.GetState_DiffPairMaxGap))) + ','
@@ -6135,7 +6517,9 @@ Begin
         + JsonBool('use_solder_mask', T.UseSolderMask) + ','
         + JsonRaw('mask_between_mils', FloatToJsonStr(CoordToMilsF(T.SolderMaskThicknessBetweenTraces))) + ','
         + JsonRaw('mask_on_top_mils', FloatToJsonStr(CoordToMilsF(T.SolderMaskThicknessOnTopOfTraces))) + ','
-        + JsonRaw('calculated_ohms', FloatToJsonStr(T.CalculatedImpedance));
+        + JsonRaw('calculated_ohms', FloatToJsonStr(T.CalculatedImpedance)) + ','
+        + JsonStr('top_reference', ImpRefName(T, True)) + ','
+        + JsonStr('bottom_reference', ImpRefName(T, False));
 End;
 
 { Set one mils field and note it in Missed when it does not read back. }
@@ -6221,7 +6605,7 @@ Begin
         V := ExtractJsonValue(Params, 'min_width_mils');
         If V <> '' Then Begin T.TraceMinWidth := MilsToCoordF(StrToFloatDef(V, 0)); If Not ImpMilsTook(T.TraceMinWidth, V) Then Missed := Missed + '"min_width_mils",'; End;
         V := ExtractJsonValue(Params, 'max_width_mils');
-        If V <> '' Then Begin T.TraceMaxWidth := MilsToCoordF(StrToFloatDef(V, 0)); If Not ImpMilsTook(T.TraceMaxWidth, V) Then Missed := Missed + '"max_width_mils",'; End;
+        If V <> '' Then Begin T.SetState_TraceMaxWidth(MilsToCoordF(StrToFloatDef(V, 0))); If Not ImpMilsTook(T.GetState_TraceMaxWidth, V) Then Missed := Missed + '"max_width_mils",'; End;
         V := ExtractJsonValue(Params, 'gap_mils');
         If V <> '' Then Begin T.DiffPairGap := MilsToCoordF(StrToFloatDef(V, 0)); If Not ImpMilsTook(T.DiffPairGap, V) Then Missed := Missed + '"gap_mils",'; End;
         V := ExtractJsonValue(Params, 'min_gap_mils');
@@ -6234,6 +6618,10 @@ Begin
         If V <> '' Then Begin T.SolderMaskThicknessBetweenTraces := MilsToCoordF(StrToFloatDef(V, 0)); If Not ImpMilsTook(T.SolderMaskThicknessBetweenTraces, V) Then Missed := Missed + '"mask_between_mils",'; End;
         V := ExtractJsonValue(Params, 'mask_on_top_mils');
         If V <> '' Then Begin T.SolderMaskThicknessOnTopOfTraces := MilsToCoordF(StrToFloatDef(V, 0)); If Not ImpMilsTook(T.SolderMaskThicknessOnTopOfTraces, V) Then Missed := Missed + '"mask_on_top_mils",'; End;
+        V := ExtractJsonValue(Params, 'top_reference');
+        If V <> '' Then Begin If Not ImpSetRef(Board, T, True, V) Then Missed := Missed + '"top_reference",'; End;
+        V := ExtractJsonValue(Params, 'bottom_reference');
+        If V <> '' Then Begin If Not ImpSetRef(Board, T, False, V) Then Missed := Missed + '"bottom_reference",'; End;
         PCBServer.SendMessageToRobots(Board.I_ObjectAddress, c_Broadcast,
             PCBM_BoardRegisteration, c_NoEventData);
     Finally
@@ -6499,7 +6887,8 @@ Var
     LayerName, AboveName, BelowName, Order : String;
     TargetLayer, RefLayer : TLayer;
     RefObj, NewObj, Walk : IPCB_LayerObject_V7;
-    Refreshed, InParts : Integer;
+    Refreshed, InParts, Copper, FirstCopper : Integer;
+    CopperNote : String;
 Begin
     Board := GetPCBBoardAnywhere(0);
     If Board = Nil Then
@@ -6531,6 +6920,21 @@ Begin
         Exit;
     End;
 
+    { A layer already in the stack is refused: inserting it again changes }
+    { nothing, and answering success would send the caller on to a save   }
+    { that writes nothing new.                                             }
+    Walk := LayerStack.FirstLayer;
+    While Walk <> Nil Do
+    Begin
+        If Walk.LayerID = TargetLayer Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'ALREADY_IN_STACK',
+                LayerDisplayName(TargetLayer) + ' is already in the layer stack');
+            Exit;
+        End;
+        Walk := LayerStack.NextLayer(Walk);
+    End;
+
     AboveName := ExtractJsonValue(Params, 'above');
     BelowName := ExtractJsonValue(Params, 'below');
     RefObj := Nil;
@@ -6558,6 +6962,29 @@ Begin
             If AboveName <> '' Then LayerStack.InsertInStackAbove(RefObj, NewObj)
             Else LayerStack.InsertInStackBelow(RefObj, NewObj);
         End;
+        { Altium can leave the inserted layer with no copper thickness, and  }
+        { the saved stack then carries a copper layer 0 thick. It takes the  }
+        { first layer's thickness, and the reply says so.                    }
+        CopperNote := '';
+        Copper := 0;
+        NewObj := Nil;
+        Try NewObj := LayerStack.LayerObject_V7[TargetLayer]; Except NewObj := Nil; End;
+        If NewObj <> Nil Then
+        Begin
+            Copper := -1;
+            Try Copper := NewObj.CopperThickness; Except Copper := -1; End;
+            FirstCopper := 0;
+            Try FirstCopper := LayerStack.FirstLayer.CopperThickness; Except FirstCopper := 0; End;
+            If (Copper = 0) And (FirstCopper > 0) Then
+            Begin
+                Try NewObj.CopperThickness := FirstCopper; Except { read back below } End;
+                Try Copper := NewObj.CopperThickness; Except End;
+                If Copper = FirstCopper Then
+                    CopperNote := 'Altium gave the new layer no copper thickness; it has the '
+                        + 'first layer''s, ' + FloatToJsonStr(CoordToMilsF(FirstCopper))
+                        + ' mil. Set it with pcb_modify_layer.';
+            End;
+        End;
         PCBServer.SendMessageToRobots(Board.I_ObjectAddress, c_Broadcast,
             PCBM_BoardRegisteration, c_NoEventData);
         { The vias already on the board do not see the new layer yet. }
@@ -6580,6 +7007,8 @@ Begin
         + ',"stack_order":[' + Order + ']'
         + ',"vias_refreshed":' + IntToStr(Refreshed)
         + ',"vias_in_components":' + IntToStr(InParts)
+        + ',"copper_thickness_mils":' + FloatToJsonStr(CoordToMilsF(Copper))
+        + ',"copper_note":"' + EscapeJsonString(CopperNote) + '"'
         + ',"file_path":"' + EscapeJsonString(Board.FileName) + '"'
         + ',"note":"Vias loaded with the board count on the new layer now. '
         + 'A via placed since the board was opened does not until the board is '
@@ -10148,7 +10577,8 @@ End;
 {..............................................................................}
 { PCB_PlaceText - Place text string on the PCB                                }
 { Params: text, x, y (mils), layer, height (mils), rotation (deg),          }
-{         stroke (mils, optional; Altium's default when empty)              }
+{         stroke (mils, optional; Altium's default when empty),             }
+{         mirror (true / false; empty = mirrored on a bottom-side layer)    }
 {..............................................................................}
 
 { A text justification by name -> Altium's TTextAutoposition ordinal, the    }
@@ -10242,6 +10672,17 @@ Begin
     Else Result := -2;
 End;
 
+{ Whether a placed text is mirrored: as asked (Flag 1 / 0),                 }
+{ else (Flag -1) when it is on a bottom-side layer (bottom copper, overlay,  }
+{ solder mask or paste), as Altium's own Place String does. A bottom-side    }
+{ text that is not mirrored reads backwards on the board, and the audit      }
+{ reports it (bottom_overlay_text_is_not_mirrored).                          }
+Function TextMirrorWanted(Flag : Integer; Layer : TLayer) : Boolean;
+Begin
+    If Flag = -1 Then Result := PcbCheckIsBottomSide(Layer)
+    Else Result := Flag = 1;
+End;
+
 Function PCB_PlaceText(Params : String; RequestId : String) : String;
 Var
     Board : IPCB_Board;
@@ -10252,7 +10693,7 @@ Var
     TX, TY : Double;
     TRot, THeight, TStroke : Double;
     FrameW, FrameH, Margin, FX, FY, Ang : Double;
-    Kind, StrokeFontNo, Just, BoldF, ItalicF, InvF : Integer;
+    Kind, StrokeFontNo, Just, BoldF, ItalicF, InvF, MirrorF : Integer;
     Box : TCoordRect;
     TargetLayer : TLayer;
 Begin
@@ -10305,6 +10746,7 @@ Begin
     BoldF := TextFlag(ExtractJsonValue(Params, 'bold'));
     ItalicF := TextFlag(ExtractJsonValue(Params, 'italic'));
     InvF := TextFlag(ExtractJsonValue(Params, 'inverted'));
+    MirrorF := TextFlag(ExtractJsonValue(Params, 'mirror'));
     JustStr := ExtractJsonValue(Params, 'justification');
     FrameWStr := ExtractJsonValue(Params, 'frame_width');
     FrameHStr := ExtractJsonValue(Params, 'frame_height');
@@ -10328,13 +10770,13 @@ Begin
     Margin := StrToFloatDef(MarginStr, 0);
 
     If (Kind = -2) Or (StrokeFontNo < 0) Or (Just < 0) Or (BoldF = -2) Or
-       (ItalicF = -2) Or (InvF = -2) Then
+       (ItalicF = -2) Or (InvF = -2) Or (MirrorF = -2) Then
     Begin
         Result := BuildErrorResponse(RequestId, 'BAD_VALUE',
             'kind is stroke or truetype; stroke_font default, sans_serif or serif; '
             + 'justification top_left, top_center, top_right, center_left, center, '
-            + 'center_right, bottom_left, bottom_center or bottom_right; bold, italic '
-            + 'and inverted true or false');
+            + 'center_right, bottom_left, bottom_center or bottom_right; bold, italic, '
+            + 'inverted and mirror true or false');
         Exit;
     End;
     If ((FrameWStr <> '') And (Not IsFloatStr(FrameWStr))) Or
@@ -10463,6 +10905,13 @@ Begin
             TextObj.Rotation := TRot;
             TextObj.EndModify;
         End;
+
+        { Mirrored last and in place: Altium flips a text about its anchor,  }
+        { so the text is moved back by the shift of its bounding box and   }
+        { lands where it would sit unmirrored. x / y mean the same with or  }
+        { without the mirror.                                               }
+        If TextMirrorWanted(MirrorF, TargetLayer) Then
+            SetTextMirrorInPlace(TextObj, True);
     Finally
         PcbEndEdit(0);
     End;
@@ -10476,6 +10925,7 @@ Begin
         + ',"font_name":"' + EscapeJsonString(TextObj.FontName) + '"'
         + ',"bold":' + BoolToJsonStr(TextObj.Bold)
         + ',"italic":' + BoolToJsonStr(TextObj.Italic)
+        + ',"mirror":' + BoolToJsonStr(TextObj.MirrorFlag)
         + ',"multiline":' + BoolToJsonStr(TextObj.Multiline)
         + ',"justification":' + IntToStr(TextObj.MultilineTextAutoPosition)
         + ',"frame_width":' + FloatToJsonStr(CoordToMilsF(TextObj.MultilineTextWidth))
@@ -10665,6 +11115,7 @@ Var
     HasMaxValue, AllowedVal : Boolean;
     L : TLayer;
     LimitCount : Integer;
+    MatchedField, MatchedMissed : String;
 Begin
     Board := GetPCBBoardAnywhere(0);
     If Board = Nil Then
@@ -10876,6 +11327,16 @@ Begin
                 Rule := RulePlaneC;
             End;
         End
+        Else If RuleTypeStr = 'matched_lengths' Then
+        Begin
+            { Made with its name and scope here; the tolerance and the     }
+            { group checks are written and read back by RuleExtrasMatched  }
+            { once the rule is on the board. Fields not given keep the     }
+            { defaults Altium gives a new rule.                            }
+            Rule := PCBServer.PCBRuleFactory(4);
+            Rule.Name := RuleName;
+            If ScopeStr <> '' Then Rule.Scope1Expression := ScopeStr;
+        End
         Else If (RuleTypeStr = 'length') Or (RuleTypeStr = 'signal_impedance')
             Or (RuleTypeStr = 'flight_time_rising') Or (RuleTypeStr = 'flight_time_falling') Then
         Begin
@@ -10898,8 +11359,8 @@ Begin
                 'Unknown rule_type: ' + RuleTypeStr + '. Use clearance, width, '
                 + 'via_size, differential_pairs, solder_mask_expansion, '
                 + 'paste_mask_expansion, vias_under_smd, polygon_connect, '
-                + 'plane_connect, length, signal_impedance, flight_time_rising or '
-                + 'flight_time_falling');
+                + 'plane_connect, length, matched_lengths, signal_impedance, '
+                + 'flight_time_rising or flight_time_falling');
             Exit;
         End;
 
@@ -10922,6 +11383,24 @@ Begin
             + '"name":"' + EscapeJsonString(RuleName) + '",'
             + '"rule_type":"' + EscapeJsonString(RuleTypeStr) + '"'
             + RuleLimitsReport(Board, Rule.RuleKind, RuleName, Params, LimitCount) + '}');
+        Exit;
+    End;
+
+    If RuleTypeStr = 'matched_lengths' Then
+    Begin
+        MatchedMissed := '';
+        MatchedField := RuleExtrasMatched(Board, RuleName, Params, MatchedMissed);
+        If MatchedMissed <> '' Then MatchedMissed := Copy(MatchedMissed, 1, Length(MatchedMissed) - 1);
+        ConnDesc := '';
+        Try ConnDesc := Rule.Descriptor; Except End;
+        Result := BuildSuccessResponse(RequestId,
+            '{"created":true,'
+            + '"name":"' + EscapeJsonString(RuleName) + '",'
+            + '"rule_type":"' + EscapeJsonString(RuleTypeStr) + '",'
+            + '"rule_kind":' + IntToStr(Rule.RuleKind) + ','
+            + '"descriptor":"' + EscapeJsonString(ConnDesc) + '",'
+            + '"settings":{' + MatchedField + '},'
+            + '"settings_not_applied":[' + MatchedMissed + ']}');
         Exit;
     End;
 
@@ -21882,231 +22361,6 @@ Begin
 End;
 
 {..............................................................................}
-{ PCB_CleanupTracks - tidy stray track geometry. Two passes, selectable via     }
-{ 'mode' (slivers | merge | both; default slivers):                             }
-{   slivers - delete tracks whose length is below min_length_mils (default 1).  }
-{   merge   - join two collinear, same-layer, same-width, same-net tracks that   }
-{             meet end-to-end into one, ONLY when the shared point is a clean    }
-{             degree-2 junction (exactly those two track ends there, with no     }
-{             via / pad / arc / third track). The guard makes the merge safe to  }
-{             run on routed copper without breaking connectivity.                }
-{..............................................................................}
-Function PCB_CleanupTracks(Params : String; RequestId : String) : String;
-Var
-    Board : IPCB_Board;
-    Iter, Iter2, SIter : IPCB_BoardIterator;
-    A, B, MergeA, MergeB : IPCB_Track;
-    SObj : IPCB_Primitive;
-    Mode : String;
-    TolC, JTolC : Integer;
-    MinLenMils : Double;
-    SliverDeleted, Merged, Guard : Integer;
-    DidWork : Boolean;
-    a1x, a1y, a2x, a2y, b1x, b1y, b2x, b2y : Double;
-    SegLen : Double;
-    Sx, Sy, FarAx, FarAy, FarBx, FarBy : Integer;
-    sax, say, sbx, sby, crossv, dotv, lna, lnb : Double;
-    TrackCnt, BlockerCnt : Integer;
-    NewT : IPCB_Track;
-    NewLayer : TLayer;
-    NewWidth : Integer;
-    NewNet : IPCB_Net;
-Begin
-    Board := GetPCBBoardAnywhere(0);
-    If Board = Nil Then
-    Begin
-        Result := BuildErrorResponse(RequestId, 'NO_PCB', 'No PCB document is active');
-        Exit;
-    End;
-
-    Mode := ExtractJsonValue(Params, 'mode');
-    If Mode = '' Then Mode := 'slivers';
-    MinLenMils := StrToFloatDef(ExtractJsonValue(Params, 'min_length_mils'), 1);
-    TolC := MilsToCoord(2);
-    JTolC := MilsToCoord(2);
-    SliverDeleted := 0;
-    Merged := 0;
-
-    { Sliver pass: find-one-delete-restart so the iterator is never stale. }
-    If (Mode = 'slivers') Or (Mode = 'both') Then
-    Begin
-        DidWork := True;
-        While DidWork Do
-        Begin
-            DidWork := False;
-            A := Nil;
-            Iter := Board.BoardIterator_Create;
-            Try
-                Iter.AddFilter_ObjectSet(MkSet(eTrackObject));
-                Iter.AddFilter_IPCB_LayerSet(LayerSet.AllLayers);
-                Iter.AddFilter_Method(eProcessAll);
-                B := Iter.FirstPCBObject;
-                While (B <> Nil) And (A = Nil) Do
-                Begin
-                    { Never delete a child primitive of a component footprint
-                      (silk ticks, courtyard lines), polygon hatch, or
-                      dimension -- only free routed copper. }
-                    If (Not B.InComponent) And (Not B.InPolygon) And (Not B.InDimension) Then
-                    Begin
-                        a1x := B.x1; a1y := B.y1; a2x := B.x2; a2y := B.y2;
-                        SegLen := Sqrt((a2x - a1x) * (a2x - a1x) + (a2y - a1y) * (a2y - a1y));
-                        If SegLen < MilsToCoordF(MinLenMils) Then A := B;
-                    End;
-                    B := Iter.NextPCBObject;
-                End;
-            Finally
-                Board.BoardIterator_Destroy(Iter);
-            End;
-            If A <> Nil Then
-            Begin
-                PcbBeginEdit(0);
-                Try
-                    Board.RemovePCBObject(A);
-                Finally
-                    PcbEndEdit(0);
-                End;
-                SliverDeleted := SliverDeleted + 1;
-                DidWork := True;
-            End;
-        End;
-    End;
-
-    { Merge pass: find-one-merge-restart. The search runs entirely inside the    }
-    { iterators using base members + typed x1/x2; the board mutation is deferred  }
-    { until both iterators are destroyed so NextPCBObject never sees a stale set. }
-    If (Mode = 'merge') Or (Mode = 'both') Then
-    Begin
-        DidWork := True;
-        Guard := 0;
-        While DidWork And (Guard < 20000) Do
-        Begin
-            DidWork := False;
-            Guard := Guard + 1;
-            MergeA := Nil; MergeB := Nil;
-            FarAx := 0; FarAy := 0; FarBx := 0; FarBy := 0;
-
-            Iter := Board.BoardIterator_Create;
-            Try
-                Iter.AddFilter_ObjectSet(MkSet(eTrackObject));
-                Iter.AddFilter_IPCB_LayerSet(LayerSet.AllLayers);
-                Iter.AddFilter_Method(eProcessAll);
-                A := Iter.FirstPCBObject;
-                While (A <> Nil) And (MergeA = Nil) Do
-                Begin
-                    Iter2 := Board.BoardIterator_Create;
-                    Try
-                        Iter2.AddFilter_ObjectSet(MkSet(eTrackObject));
-                        Iter2.AddFilter_IPCB_LayerSet(LayerSet.AllLayers);
-                        Iter2.AddFilter_Method(eProcessAll);
-                        B := Iter2.FirstPCBObject;
-                        While (B <> Nil) And (MergeA = Nil) Do
-                        Begin
-                            If (A.I_ObjectAddress <> B.I_ObjectAddress)
-                               And (A.Layer = B.Layer) And (A.Width = B.Width)
-                               And (TrackNetNm(A) = TrackNetNm(B))
-                               { only merge free routed copper -- never child
-                                 primitives of footprints/polygons/dimensions }
-                               And (Not A.InComponent) And (Not A.InPolygon) And (Not A.InDimension)
-                               And (Not B.InComponent) And (Not B.InPolygon) And (Not B.InDimension) Then
-                            Begin
-                                a1x := A.x1; a1y := A.y1; a2x := A.x2; a2y := A.y2;
-                                b1x := B.x1; b1y := B.y1; b2x := B.x2; b2y := B.y2;
-                                { locate the single shared endpoint S; A2/B2 are the far ends }
-                                If PointsNearC(Round(a1x), Round(a1y), Round(b1x), Round(b1y), TolC) Then
-                                Begin Sx := Round(a1x); Sy := Round(a1y); FarAx := Round(a2x); FarAy := Round(a2y); FarBx := Round(b2x); FarBy := Round(b2y); End
-                                Else If PointsNearC(Round(a1x), Round(a1y), Round(b2x), Round(b2y), TolC) Then
-                                Begin Sx := Round(a1x); Sy := Round(a1y); FarAx := Round(a2x); FarAy := Round(a2y); FarBx := Round(b1x); FarBy := Round(b1y); End
-                                Else If PointsNearC(Round(a2x), Round(a2y), Round(b1x), Round(b1y), TolC) Then
-                                Begin Sx := Round(a2x); Sy := Round(a2y); FarAx := Round(a1x); FarAy := Round(a1y); FarBx := Round(b2x); FarBy := Round(b2y); End
-                                Else If PointsNearC(Round(a2x), Round(a2y), Round(b2x), Round(b2y), TolC) Then
-                                Begin Sx := Round(a2x); Sy := Round(a2y); FarAx := Round(a1x); FarAy := Round(a1y); FarBx := Round(b1x); FarBy := Round(b1y); End
-                                Else
-                                    Sx := -MAX_INT;  { sentinel: no shared endpoint }
-
-                                If Sx <> -MAX_INT Then
-                                Begin
-                                    { collinear continuation: far ends point opposite directions through S }
-                                    { Reals, or the squares below overflow. }
-                                    sax := (FarAx - Sx) * 1.0; say := (FarAy - Sy) * 1.0;
-                                    sbx := (FarBx - Sx) * 1.0; sby := (FarBy - Sy) * 1.0;
-                                    lna := Sqrt(sax * sax + say * say);
-                                    lnb := Sqrt(sbx * sbx + sby * sby);
-                                    If (lna > 0) And (lnb > 0) Then
-                                    Begin
-                                        crossv := Abs(sax * sby - say * sbx) / (lna * lnb);
-                                        dotv := sax * sbx + say * sby;
-                                        If (crossv < 0.02) And (dotv < 0) Then
-                                        Begin
-                                            { degree-2 junction guard at S using base members only }
-                                            TrackCnt := 0; BlockerCnt := 0;
-                                            SIter := Board.SpatialIterator_Create;
-                                            Try
-                                                SIter.AddFilter_ObjectSet(MkSet(eTrackObject, eArcObject, eViaObject, ePadObject));
-                                                SIter.AddFilter_IPCB_LayerSet(LayerSet.AllLayers);
-                                                SIter.AddFilter_Area(Sx - JTolC, Sy - JTolC, Sx + JTolC, Sy + JTolC);
-                                                SObj := SIter.FirstPCBObject;
-                                                While SObj <> Nil Do
-                                                Begin
-                                                    If SObj.ObjectId = eTrackObject Then TrackCnt := TrackCnt + 1
-                                                    Else BlockerCnt := BlockerCnt + 1;
-                                                    SObj := SIter.NextPCBObject;
-                                                End;
-                                            Finally
-                                                Board.SpatialIterator_Destroy(SIter);
-                                            End;
-
-                                            If (TrackCnt = 2) And (BlockerCnt = 0) Then
-                                            Begin
-                                                MergeA := A; MergeB := B;
-                                                NewLayer := A.Layer; NewWidth := A.Width; NewNet := A.Net;
-                                            End;
-                                        End;
-                                    End;
-                                End;
-                            End;
-                            B := Iter2.NextPCBObject;
-                        End;
-                    Finally
-                        Board.BoardIterator_Destroy(Iter2);
-                    End;
-                    A := Iter.NextPCBObject;
-                End;
-            Finally
-                Board.BoardIterator_Destroy(Iter);
-            End;
-
-            If MergeA <> Nil Then
-            Begin
-                PcbBeginEdit(0);
-                Try
-                    NewT := PCBServer.PCBObjectFactory(eTrackObject, eNoDimension, eCreate_Default);
-                    NewT.Layer := NewLayer;
-                    NewT.Width := NewWidth;
-                    NewT.x1 := FarAx; NewT.y1 := FarAy;
-                    NewT.x2 := FarBx; NewT.y2 := FarBy;
-                    BindPrimitiveToNet(NewNet, NewT);
-                    Board.AddPCBObject(NewT);
-                    PCBServer.SendMessageToRobots(Board.I_ObjectAddress, c_Broadcast,
-                        PCBM_BoardRegisteration, NewT.I_ObjectAddress);
-                    Board.RemovePCBObject(MergeA);
-                    Board.RemovePCBObject(MergeB);
-                Finally
-                    PcbEndEdit(0);
-                End;
-                Merged := Merged + 1;
-                DidWork := True;
-            End;
-        End;
-    End;
-
-    MarkDocDirtyByPath(Board.FileName);
-    Result := BuildSuccessResponse(RequestId,
-        '{"slivers_deleted":' + IntToStr(SliverDeleted)
-        + ',"merged":' + IntToStr(Merged)
-        + ',"mode":"' + EscapeJsonString(Mode) + '"}');
-End;
-
-{..............................................................................}
 { PCB_PlaceThievingPads - fill bare copper area with a grid of small isolated   }
 { pads (thieving) so plating current spreads evenly. A grid point is skipped     }
 { whenever ANY existing primitive (track / arc / via / pad / fill / region /     }
@@ -26128,7 +26382,9 @@ Begin
                     If Prim.ObjectId = eTrackObject Then
                     Begin
                         Trk := Prim;
-                        LenMils := LenMils + CoordToMilsF(Round(Sqrt(Sqr(Trk.x2 - Trk.x1) + Sqr(Trk.y2 - Trk.y1))));
+                        LenMils := LenMils + CoordToMilsF(Round(Sqrt(
+                            (Trk.x2 * 1.0 - Trk.x1) * (Trk.x2 * 1.0 - Trk.x1)
+                            + (Trk.y2 * 1.0 - Trk.y1) * (Trk.y2 * 1.0 - Trk.y1))));
                     End
                     Else
                     Begin
@@ -29728,8 +29984,12 @@ Begin
                                 Track.Width := WW;
                                 Track.EndModify;
                                 { Read back: a width or end that did not take counts. }
-                                If (Track.X1 <> WX1) Or (Track.Y1 <> WY1) Or (Track.X2 <> WX2)
-                                    Or (Track.Y2 <> WY2) Or (Track.Width <> WW) Then Inc(WireOff);
+                                { Altium may hold the two ends in the other order.    }
+                                If (Track.Width <> WW)
+                                    Or (((Track.X1 <> WX1) Or (Track.Y1 <> WY1)
+                                         Or (Track.X2 <> WX2) Or (Track.Y2 <> WY2))
+                                    And ((Track.X1 <> WX2) Or (Track.Y1 <> WY2)
+                                         Or (Track.X2 <> WX1) Or (Track.Y2 <> WY1))) Then Inc(WireOff);
                             End;
                         End
                         Else If KindNo = 2 Then
@@ -30739,13 +30999,58 @@ End;
 
 {..............................................................................}
 { PCB_LocalGrid - a cartesian or polar grid for one area of the board.        }
-{ Params: action add_cartesian|add_polar|delete_all|at; x, y (origin, mils), }
-{ name, step_x, step_y, rotation (cartesian); angular_step, radial_step,     }
-{ min_radius, max_radius, start_angle, end_angle (polar).                   }
-{ 'at' reads the grid that applies at x, y.                                  }
+{ Params: action add_cartesian|add_polar|delete_all|delete|list|at; x, y     }
+{ (origin, mils), name, step_x, step_y, rotation, width, height (cartesian;  }
+{ width and height are one quadrant's size in mils); angular_step,          }
+{ radial_step, min_radius, max_radius, start_angle, end_angle (polar).      }
+{ 'at' reads the grid that applies at x, y; 'list' reads every grid;        }
+{ 'delete' removes the grids named name.                                    }
+{                                                                            }
+{ A grid made here carries its kind at the end of its name, _cart or _pol.   }
+{ A script cannot ask a grid its kind: no member says it, and                }
+{ reading a member the grid lacks (GridStepX of a polar grid, AngularStep of }
+{ a cartesian one) raises an Undeclared identifier error inside Try and      }
+{ stops the script. So list reads the own members of a grid only when it is }
+{ tagged or the default board grid (cartesian); any other grid, one made in }
+{ the grid manager of Altium, is listed with the members both kinds have.   }
 {..............................................................................}
-{ The members every placement grid has, as JSON members (no braces). }
-Function SdkGridCommonJson(G : IPCB_PlacementGrid) : String;
+{ The kind the name of a grid says: cartesian, polar, or nothing. The     }
+{ default board grid is always cartesian.                                 }
+Function GridKindOfName(Name : String; IsDefault : Boolean) : String;
+Begin
+    Result := '';
+    If IsDefault Then
+        Result := 'cartesian'
+    Else If (Length(Name) > 5) And (Copy(Name, Length(Name) - 4, 5) = '_cart') Then
+        Result := 'cartesian'
+    Else If (Length(Name) > 4) And (Copy(Name, Length(Name) - 3, 4) = '_pol') Then
+        Result := 'polar';
+End;
+
+{ The name without its kind tag, as it was given. }
+Function GridShownName(Name : String) : String;
+Begin
+    Result := Name;
+    If (Length(Name) > 5) And (Copy(Name, Length(Name) - 4, 5) = '_cart') Then
+        Result := Copy(Name, 1, Length(Name) - 5)
+    Else If (Length(Name) > 4) And (Copy(Name, Length(Name) - 3, 4) = '_pol') Then
+        Result := Copy(Name, 1, Length(Name) - 4);
+End;
+
+{ The name a new grid of Kind gets: as given, its tag added once. }
+Function GridTaggedName(Name, Kind : String) : String;
+Begin
+    If GridKindOfName(Name, False) = Kind Then
+        Result := Name
+    Else If Kind = 'polar' Then
+        Result := Name + '_pol'
+    Else
+        Result := Name + '_cart';
+End;
+
+{ The members every placement grid has, as JSON members (no braces): the }
+{ name as given, the name stored (with its kind tag) and the kind.       }
+Function SdkGridCommonJson(G : IPCB_PlacementGrid; Kind : String) : String;
 Var
     Name : String;
     Pri, Misses : Integer;
@@ -30755,7 +31060,9 @@ Begin
     Try Name := G.GetProperty_NameW; Except Inc(Misses); End;
     Try Pri := G.GetProperty_Priority; Except Inc(Misses); End;
     Try IsDefault := G.GetProperty_IsDefault; Except Inc(Misses); End;
-    Result := JsonStr('name', Name) + ','
+    Result := JsonStr('name', GridShownName(Name)) + ','
+        + JsonStr('stored_name', Name) + ','
+        + JsonStr('kind', Kind) + ','
         + JsonInt('priority', Pri) + ','
         + JsonBool('is_default', IsDefault) + ','
         + JsonInt('read_errors', Misses);
@@ -30764,15 +31071,19 @@ End;
 Function SdkCartesianJson(G : IPCB_CartesianGrid) : String;
 Var
     StepX, StepY, Rot : Double;
+    QX, QY : Integer;
 Begin
-    StepX := 0; StepY := 0; Rot := 0;
+    StepX := 0; StepY := 0; Rot := 0; QX := 0; QY := 0;
     Try StepX := G.GetProperty_GridStepX; Except End;
     Try StepY := G.GetProperty_GridStepY; Except End;
     Try Rot := G.GetProperty_Rotation; Except End;
-    Result := JsonObj(SdkGridCommonJson(G) + ','
-        + JsonStr('kind', 'cartesian') + ','
+    Try QX := G.GetProperty_QuadrantSizeX; Except End;
+    Try QY := G.GetProperty_QuadrantSizeY; Except End;
+    Result := JsonObj(SdkGridCommonJson(G, 'cartesian') + ','
         + JsonFloat('step_x_mils', StepX / 10000) + ','
         + JsonFloat('step_y_mils', StepY / 10000) + ','
+        + JsonFloat('width_mils', CoordToMilsF(QX)) + ','
+        + JsonFloat('height_mils', CoordToMilsF(QY)) + ','
         + JsonFloat('rotation', Rot));
 End;
 
@@ -30787,14 +31098,49 @@ Begin
     Try RMax := G.GetProperty_MaxRadius; Except End;
     Try A1 := G.GetProperty_StartAngle; Except End;
     Try A2 := G.GetProperty_EndAngle; Except End;
-    Result := JsonObj(SdkGridCommonJson(G) + ','
-        + JsonStr('kind', 'polar') + ','
+    Result := JsonObj(SdkGridCommonJson(G, 'polar') + ','
         + JsonFloat('angular_step', AStep) + ','
         + JsonFloat('radial_step_mils', RStep / 10000) + ','
         + JsonFloat('min_radius_mils', RMin / 10000) + ','
         + JsonFloat('max_radius_mils', RMax / 10000) + ','
         + JsonFloat('start_angle', A1) + ','
         + JsonFloat('end_angle', A2));
+End;
+
+{ The kind of one grid of the board, from its name: cartesian, polar or }
+{ unknown. Never by reading a member of one kind: see the note above.    }
+Function GridKindOf(G : IPCB_PlacementGrid) : String;
+Var
+    Name : String;
+    IsDefault : Boolean;
+Begin
+    Name := ''; IsDefault := False;
+    Try Name := G.GetProperty_NameW; Except End;
+    Try IsDefault := G.GetProperty_IsDefault; Except End;
+    Result := GridKindOfName(Name, IsDefault);
+    If Result = '' Then Result := 'unknown';
+End;
+
+{ One grid of the board as JSON: its own members only when its kind is known. }
+Function SdkAnyGridJson(G : IPCB_PlacementGrid) : String;
+Var
+    CG : IPCB_CartesianGrid;
+    PG : IPCB_PolarGrid;
+    Kind : String;
+Begin
+    Kind := GridKindOf(G);
+    If Kind = 'cartesian' Then
+    Begin
+        CG := G;
+        Result := SdkCartesianJson(CG);
+    End
+    Else If Kind = 'polar' Then
+    Begin
+        PG := G;
+        Result := SdkPolarJson(PG);
+    End
+    Else
+        Result := JsonObj(SdkGridCommonJson(G, Kind));
 End;
 
 Function PCB_LocalGrid(Params : String; RequestId : String) : String;
@@ -30804,14 +31150,15 @@ Var
     G : IPCB_PlacementGrid;
     CG : IPCB_CartesianGrid;
     PG : IPCB_PolarGrid;
-    Action, Name, Problem, Body, V : String;
-    X, Y : Integer;
+    It : IPCB_PlacementGridIterator;
+    Action, Name, Problem, Body, V, GridName : String;
+    X, Y, Count, Deleted : Integer;
 Begin
     Action := LowerCase(ExtractJsonValue(Params, 'action'));
-    If Pos('|' + Action + '|', '|add_cartesian|add_polar|delete_all|at|') = 0 Then
+    If Pos('|' + Action + '|', '|add_cartesian|add_polar|delete_all|delete|list|at|') = 0 Then
     Begin
         Result := BuildErrorResponse(RequestId, 'BAD_PARAM',
-            'action is add_cartesian, add_polar, delete_all or at');
+            'action is add_cartesian, add_polar, delete_all, delete, list or at');
         Exit;
     End;
     X := MilsToCoordF(StrToFloatDef(ExtractJsonValue(Params, 'x'), 0));
@@ -30839,6 +31186,81 @@ Begin
             + JsonBool('done', Problem = '') + ',' + JsonStr('problem', Problem)));
         Exit;
     End;
+    If (Action = 'list') Or (Action = 'delete') Then
+    Begin
+        If (Action = 'delete') And (Name = '') Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'BAD_PARAM', 'delete needs the name of the grid');
+            Exit;
+        End;
+        It := Nil;
+        Try It := Mgr.CreatePlacementGridIterator; Except It := Nil; End;
+        If It = Nil Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'NOT_SUPPORTED', 'The grid manager gives scripts no list of its grids');
+            Exit;
+        End;
+        Body := '';
+        Count := 0;
+        G := It.First;
+        While G <> Nil Do
+        Begin
+            GridName := '';
+            Try GridName := G.GetProperty_NameW; Except End;
+            If Action = 'list' Then
+            Begin
+                If Body <> '' Then Body := Body + ',';
+                Body := Body + SdkAnyGridJson(G);
+            End
+            Else If SameText(GridName, Name) Or SameText(GridShownName(GridName), Name) Then
+                { Counted here and deleted after the walk, so the walk is }
+                { not changed under it.                                   }
+                Inc(Count);
+            G := It.Next;
+        End;
+        If Action = 'list' Then
+        Begin
+            Result := BuildSuccessResponse(RequestId, JsonObj(JsonStr('action', Action) + ','
+                + JsonRaw('grids', '[' + Body + ']')));
+            Exit;
+        End;
+        Problem := '';
+        Deleted := 0;
+        While Deleted < Count Do
+        Begin
+            G := Nil;
+            It := Nil;
+            Try It := Mgr.CreatePlacementGridIterator; Except It := Nil; End;
+            If It <> Nil Then
+            Begin
+                G := It.First;
+                While G <> Nil Do
+                Begin
+                    GridName := '';
+                    Try GridName := G.GetProperty_NameW; Except End;
+                    If SameText(GridName, Name) Or SameText(GridShownName(GridName), Name) Then Break;
+                    G := It.Next;
+                End;
+            End;
+            If G = Nil Then Break;
+            Try
+                If Not Mgr.DeleteGrid(G) Then Problem := 'the grid manager kept a grid';
+            Except
+                Problem := 'the grid manager raised an error';
+            End;
+            If Problem <> '' Then Break;
+            Inc(Deleted);
+        End;
+        If Deleted > 0 Then
+        Begin
+            MarkDocDirtyByPath(Board.FileName);
+            Try Board.GraphicallyInvalidate; Except End;
+        End;
+        Result := BuildSuccessResponse(RequestId, JsonObj(JsonStr('action', Action) + ','
+            + JsonInt('deleted', Deleted) + ',' + JsonBool('done', (Count > 0) And (Problem = '')) + ','
+            + JsonStr('problem', Problem)));
+        Exit;
+    End;
     If Action = 'at' Then
     Begin
         G := Nil;
@@ -30849,7 +31271,14 @@ Begin
             Exit;
         End;
         Result := BuildSuccessResponse(RequestId, JsonObj(JsonBool('found', True) + ','
-            + JsonRaw('grid', JsonObj(SdkGridCommonJson(G)))));
+            + JsonRaw('grid', JsonObj(SdkGridCommonJson(G, GridKindOf(G))))));
+        Exit;
+    End;
+    If ((Action = 'add_polar') And (GridKindOfName(Name, False) = 'cartesian'))
+        Or ((Action = 'add_cartesian') And (GridKindOfName(Name, False) = 'polar')) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_PARAM',
+            'the name ends in the tag of the other kind (_cart for a cartesian grid, _pol for a polar one)');
         Exit;
     End;
     If Action = 'add_polar' Then
@@ -30863,10 +31292,13 @@ Begin
             Exit;
         End;
         Try PG.SetProperty_Origin(Point(X, Y)); Except Problem := Problem + 'origin '; End;
-        If Name <> '' Then
+        GridName := Name;
+        If GridName = '' Then
         Begin
-            Try PG.SetProperty_NameW(Name); Except Problem := Problem + 'name '; End;
+            Try GridName := PG.GetProperty_NameW; Except End;
         End;
+        If GridName = '' Then GridName := 'Grid';
+        Try PG.SetProperty_NameW(GridTaggedName(GridName, 'polar')); Except Problem := Problem + 'name '; End;
         V := ExtractJsonValue(Params, 'angular_step');
         If V <> '' Then
         Begin
@@ -30910,10 +31342,13 @@ Begin
             Exit;
         End;
         Try CG.SetProperty_Origin(Point(X, Y)); Except Problem := Problem + 'origin '; End;
-        If Name <> '' Then
+        GridName := Name;
+        If GridName = '' Then
         Begin
-            Try CG.SetProperty_NameW(Name); Except Problem := Problem + 'name '; End;
+            Try GridName := CG.GetProperty_NameW; Except End;
         End;
+        If GridName = '' Then GridName := 'Grid';
+        Try CG.SetProperty_NameW(GridTaggedName(GridName, 'cartesian')); Except Problem := Problem + 'name '; End;
         V := ExtractJsonValue(Params, 'step_x');
         If V <> '' Then
         Begin
@@ -30928,6 +31363,16 @@ Begin
         If V <> '' Then
         Begin
             Try CG.SetProperty_Rotation(StrToFloatDef(V, 0)); Except Problem := Problem + 'rotation '; End;
+        End;
+        V := ExtractJsonValue(Params, 'width');
+        If V <> '' Then
+        Begin
+            Try CG.SetProperty_QuadrantSizeX(MilsToCoordF(StrToFloatDef(V, 0))); Except Problem := Problem + 'width '; End;
+        End;
+        V := ExtractJsonValue(Params, 'height');
+        If V <> '' Then
+        Begin
+            Try CG.SetProperty_QuadrantSizeY(MilsToCoordF(StrToFloatDef(V, 0))); Except Problem := Problem + 'height '; End;
         End;
         Body := SdkCartesianJson(CG);
     End;
@@ -32904,7 +33349,6 @@ Begin
         'apply_via_template':      Result := PCB_ApplyViaTemplate(Params, RequestId);
         'copy_designators_to_mech': Result := PCB_CopyDesignatorsToMechLayer(Params, RequestId);
         'trim_extend_track':       Result := PCB_TrimExtendTrack(Params, RequestId);
-        'cleanup_tracks':          Result := PCB_CleanupTracks(Params, RequestId);
         'unroute':                 Result := PCB_Unroute(Params, RequestId);
         'place_thieving_pads':     Result := PCB_PlaceThievingPads(Params, RequestId);
         'move_tracks_to_layer':    Result := PCB_MoveTracksToLayer(Params, RequestId);

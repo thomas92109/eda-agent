@@ -151,13 +151,17 @@ def test_the_review_names_a_pad_entered_at_an_angle_or_crossed_off_centre():
         return {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "width": 4, "layer": "TopLayer",
                 "net_name": "X"}
 
-    got = review.pad_entries([t(0, 0, 50, 50), t(50, 50, 150, 50), t(150, 50, 200, 50),
+    # Entered at 30 degrees: off the 45 degree grid of the pad's axes.
+    got = review.pad_entries([t(0, 0, 86.6, 50), t(86.6, 50, 150, 50), t(150, 50, 200, 50),
                               t(200, 50, 200, 0)], pads)
-    assert got == {"X": ["enters Y1.1 at 45 degrees to its axis", "crosses C1.1 off its centre"]}
+    assert got == {"X": ["enters Y1.1 at 30 degrees to its axis", "crosses C1.1 off its centre"]}
+    # A 45 degree piece onto the centre is a dogleg's, and is no finding.
+    ok = review.pad_entries([t(0, 0, 50, 50), t(50, 50, 100, 50)], pads)
+    assert ok == {}
     b = _board()
     found = review.findings(b, b, [], [], B.Brief(), [], {}, {}, {}, {}, entries=got)
     assert [f["id"] for f in found] == ["pad_entry:X"]
-    assert found[0]["text"].startswith("X: enters Y1.1 at 45 degrees")
+    assert found[0]["text"].startswith("X: enters Y1.1 at 30 degrees")
 
 
 def test_a_width_too_wide_for_the_gap_is_named_even_after_the_rip_ups():
@@ -180,3 +184,49 @@ def test_a_width_too_wide_for_the_gap_is_named_even_after_the_rip_ups():
     assert width and width[0]["routes"]
     assert width[0]["apply"]["drop"] == [{"nets": ["A"], "rules": ["width"]}]
     assert opts[0] is width[0], "the option that routes comes first"
+
+
+def test_a_fenced_net_is_laid_again_clean_and_stays_inside():
+    import math
+    wall = [(250, 150), (350, 150), (350, 400), (250, 400)]
+    region = [(50, 60), (550, 60), (550, 260), (50, 260)]
+    res = route_job({"board": _board(), "brief": [
+        {"nets": ["A"], "layers": ["TopLayer"], "keep_out": [wall], "region": [region],
+         "max_vias": 0}]})
+    ts = _tracks(res)
+    assert ts and res["summary"]["completion"] == 1.0 and not res["brief"]["outside_brief"]
+    assert not B.broken(B.Brief.from_list([{"nets": ["A"], "keep_out": [wall], "region": [region]}]),
+                        [_T(t) for t in ts], [])
+    # Between the pads (a round pad is entered at its centre from any side)
+    # the runs are 45/90, round the wall in a few of them, not a staircase
+    # of grid steps (16 pieces as routed).
+    centres = {(100.0, 200.0), (500.0, 200.0)}
+    for t in ts:
+        if {(round(t["x1"], 1), round(t["y1"], 1)), (round(t["x2"], 1), round(t["y2"], 1))} & centres:
+            continue
+        ang = math.degrees(math.atan2(t["y2"] - t["y1"], t["x2"] - t["x1"])) % 45.0
+        assert min(ang, 45.0 - ang) < 0.05
+    assert len(ts) <= 6
+
+
+def _T(t):
+    return Track(t["layer"], t["x1"], t["y1"], t["x2"], t["y2"], t["width"], net=t["net_name"])
+
+
+def test_a_layer_given_by_its_own_name_on_the_board_is_that_layer():
+    b = _board()
+    b.layers[1].label = "L2-BOT"
+    brief = B.board_layers(b, B.Brief.from_list(
+        [{"nets": ["A"], "layers": ["l2-bot"], "width": 12, "source": "test"}]))
+    assert brief.entries[0].layers == ("BottomLayer",)
+    assert B.check(b, brief)["errors"] == []
+
+
+def test_a_layer_that_is_not_there_is_refused_once_not_as_a_gap_in_the_stack():
+    b = _board()
+    got = B.check(b, B.Brief.from_list(
+        [{"nets": ["A"], "layers": ["L3-SIG"], "impedance": 50, "width": 10,
+          "source": "test"}]))
+    text = " ".join(got["errors"])
+    assert "no copper layer ['L3-SIG']" in text
+    assert "dielectric next to ['L3-SIG']" not in text

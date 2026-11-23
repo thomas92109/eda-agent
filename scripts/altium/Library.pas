@@ -1108,12 +1108,38 @@ End;
 Function Lib_SetCurrentComponent(Params : String; RequestId : String) : String;
 Var
     Name : String;
+    Part : Integer;
     Component : ISch_Component;
 Begin
     Name := ExtractJsonValue(Params, 'name');
     If Name = '' Then
     Begin
         Result := BuildErrorResponse(RequestId, 'MISSING_NAME', 'name is required');
+        Exit;
+    End;
+
+    Part := StrToIntDef(ExtractJsonValue(Params, 'part'), 0);
+    If Part > 0 Then
+    Begin
+        { The displayed part, moved by the editor's own command and read back: }
+        { "current part" menu commands then act on it.                         }
+        If SelectLibComponent(Name) = Nil Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'NOT_FOUND',
+                'Component not found in active library: ' + Name);
+            Exit;
+        End;
+        Component := SelectLibComponentPart(Name, Part);
+        If Component = Nil Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'PART_NOT_REACHED',
+                'The editor did not reach part ' + IntToStr(Part) + ' of ' + Name
+                + '; the symbol may have fewer parts.');
+            Exit;
+        End;
+        Result := BuildSuccessResponse(RequestId,
+            '{"success":true,"name":"' + EscapeJsonString(Name) + '","part":'
+            + IntToStr(Part) + ',"part_count":' + IntToStr(Component.PartCount) + '}');
         Exit;
     End;
 
@@ -17916,6 +17942,175 @@ Begin
     End;
 End;
 
+{ What part P of a symbol holds, as text to compare: its pin designators,    }
+{ sorted, and how many other objects it owns. Shared objects (part 0) are   }
+{ not counted. Pins gives the pin count.                                     }
+Function SymbolPartPrint(Comp : ISch_Component; P : Integer; Var Pins : Integer) : String;
+Var
+    Iter : ISch_Iterator;
+    Obj : ISch_GraphicalObject;
+    Names : TStringList;
+    Owner, Others : Integer;
+Begin
+    Pins := 0;
+    Others := 0;
+    Names := TStringList.Create;
+    Names.Sorted := True;
+    Names.Duplicates := dupIgnore;
+    Iter := Comp.SchIterator_Create;
+    Try
+        Obj := Iter.FirstSchObject;
+        While Obj <> Nil Do
+        Begin
+            Owner := -1;
+            Try Owner := Obj.OwnerPartId; Except End;
+            If Owner = P Then
+            Begin
+                If Obj.ObjectId = ePin Then
+                Begin
+                    Inc(Pins);
+                    Names.Add(Obj.Designator);
+                End
+                Else
+                    Inc(Others);
+            End;
+            Obj := Iter.NextSchObject;
+        End;
+        Result := Names.CommaText + '/' + IntToStr(Others);
+    Finally
+        Comp.SchIterator_Destroy(Iter);
+        Names.Free;
+    End;
+End;
+
+{ Every part's print, in order, leaving out part Skip (0 leaves none out). }
+Function SymbolPartPrints(Comp : ISch_Component; Skip : Integer) : String;
+Var
+    P, Pins : Integer;
+Begin
+    Result := '';
+    For P := 1 To Comp.PartCount Do
+        If P <> Skip Then
+            Result := Result + '#' + SymbolPartPrint(Comp, P, Pins);
+End;
+
+{ Remove the named parts of a symbol, highest first, so the numbers still to }
+{ come do not move. Each removal goes through the library's own Remove Part  }
+{ on the part CurrentPartID names, and is checked by what every other part   }
+{ holds: the parts left must be the ones before it, less the one removed, in }
+{ order. A removal that took anything else stops the run (Undo restores it). }
+{ A part that still has pins is refused unless AllowPins.                    }
+Function RemoveSymbolParts(SchLib : ISch_Lib; Comp : ISch_Component; LibPath : String;
+    Name : String; RemoveStr : String; AllowPins : Boolean; RequestId : String) : String;
+Var
+    Rest, Item, Wanted, Held, Done, Stopped, PartsJson, Expected : String;
+    P, Before, Count, Pins, Comma : Integer;
+Begin
+    Before := Comp.PartCount;
+    Wanted := ',';
+    Rest := RemoveStr + ',';
+    Count := 0;
+    While Rest <> '' Do
+    Begin
+        Comma := Pos(',', Rest);
+        Item := Trim(Copy(Rest, 1, Comma - 1));
+        Rest := Copy(Rest, Comma + 1, Length(Rest));
+        If Item <> '' Then
+        Begin
+            P := StrToIntDef(Item, 0);
+            If (P < 1) Or (P > Before) Then
+            Begin
+                Result := BuildErrorResponse(RequestId, 'INVALID_VALUE',
+                    Name + ' has parts 1 to ' + IntToStr(Before) + '; there is no part '
+                    + Item + '. Nothing was changed.');
+                Exit;
+            End;
+            If Pos(',' + IntToStr(P) + ',', Wanted) = 0 Then
+            Begin
+                Wanted := Wanted + IntToStr(P) + ',';
+                Inc(Count);
+            End;
+        End;
+    End;
+    If Count = 0 Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'INVALID_VALUE',
+            'remove_parts names no part. Nothing was changed.');
+        Exit;
+    End;
+    If Count >= Before Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'INVALID_VALUE',
+            'A symbol keeps at least one part; ' + Name + ' has ' + IntToStr(Before)
+            + '. Nothing was changed.');
+        Exit;
+    End;
+
+    Held := '';
+    For P := 1 To Before Do
+        If Pos(',' + IntToStr(P) + ',', Wanted) > 0 Then
+        Begin
+            SymbolPartPrint(Comp, P, Pins);
+            If Pins > 0 Then
+            Begin
+                If Held <> '' Then Held := Held + ', ';
+                Held := Held + 'part ' + IntToStr(P) + ' (' + IntToStr(Pins) + ' pins)';
+            End;
+        End;
+    If (Held <> '') And (Not AllowPins) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'PART_HAS_PINS',
+            'Still holding pins: ' + Held + '. Give allow_pins to remove them with '
+            + 'their pins, or move the pins first. Nothing was changed.');
+        Exit;
+    End;
+
+    SchLib.CurrentSchComponent := Comp;
+    Done := '';
+    Stopped := '';
+    SchBeginEdit(SchLib, '');
+    Try
+        For P := Before DownTo 1 Do
+            If (Stopped = '') And (Pos(',' + IntToStr(P) + ',', Wanted) > 0) Then
+            Begin
+                Expected := SymbolPartPrints(Comp, P);
+                Comp.CurrentPartID := P;
+                SchLib.SetState_CurrentSchComponentRemovePart;
+                If SymbolPartPrints(Comp, 0) <> Expected Then
+                    Stopped := 'removing part ' + IntToStr(P) + ' did not leave the other '
+                        + 'parts as they were; Undo in Altium restores the symbol'
+                Else
+                Begin
+                    If Done <> '' Then Done := Done + ',';
+                    Done := Done + IntToStr(P);
+                End;
+            End;
+        Comp.CurrentPartID := 1;
+    Finally
+        SchEndEdit(SchLib, 'Edit');
+    End;
+    Try SchLib.GraphicallyInvalidate; Except End;
+    If Comp.PartCount <> Before Then MarkDocDirtyByPath(LibPath);
+
+    PartsJson := '';
+    For P := 1 To Comp.PartCount Do
+    Begin
+        SymbolPartPrint(Comp, P, Pins);
+        If PartsJson <> '' Then PartsJson := PartsJson + ',';
+        PartsJson := PartsJson + '{"part":' + IntToStr(P) + ',"pins":' + IntToStr(Pins) + '}';
+    End;
+
+    Result := BuildSuccessResponse(RequestId, JsonObj(
+        JsonStr('library', LibPath) + ','
+        + JsonStr('name', Name) + ','
+        + JsonInt('part_count_before', Before) + ','
+        + JsonInt('part_count', Comp.PartCount) + ','
+        + JsonRaw('removed_parts', '[' + Done + ']') + ','
+        + JsonRaw('parts', '[' + PartsJson + ']') + ','
+        + JsonBool('complete', Stopped = '') + ','
+        + JsonStr('stopped', Stopped)));
+End;
+
 { Lib_SetSymbolParts - set how many parts and display modes a SchLib symbol   }
 { has, through the library's own part and mode commands                       }
 { (ISch_Lib.SetState_CurrentSchComponentAddPart / RemovePart / AddDisplayMode }
@@ -17927,7 +18122,7 @@ End;
 { (either may be empty: left as it is).                                       }
 Function Lib_SetSymbolParts(Params : String; RequestId : String) : String;
 Var
-    LibPath, Name, PartStr, ModeStr, Stopped : String;
+    LibPath, Name, PartStr, ModeStr, Stopped, RemoveStr : String;
     SchLib : ISch_Lib;
     Comp : ISch_Component;
     WantParts, WantModes, PartsBefore, ModesBefore, Was, Guard : Integer;
@@ -17937,9 +18132,16 @@ Begin
     Name := ExtractJsonValue(Params, 'name');
     PartStr := ExtractJsonValue(Params, 'part_count');
     ModeStr := ExtractJsonValue(Params, 'display_mode_count');
+    RemoveStr := ExtractJsonValue(Params, 'remove_parts');
     If Name = '' Then
     Begin
         Result := BuildErrorResponse(RequestId, 'MISSING_PARAM', 'name is required');
+        Exit;
+    End;
+    If (RemoveStr <> '') And ((PartStr <> '') Or (ModeStr <> '')) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'INVALID_VALUE',
+            'remove_parts goes alone: give part_count or display_mode_count in another call');
         Exit;
     End;
     WantParts := StrToIntDef(PartStr, -1);
@@ -17962,6 +18164,13 @@ Begin
     Begin
         Result := BuildErrorResponse(RequestId, 'NO_COMPONENT',
             'No symbol named ' + Name + ' in ' + LibPath);
+        Exit;
+    End;
+
+    If RemoveStr <> '' Then
+    Begin
+        Result := RemoveSymbolParts(SchLib, Comp, LibPath, Name, RemoveStr,
+            ExtractJsonValue(Params, 'allow_pins') = 'true', RequestId);
         Exit;
     End;
 
@@ -18260,6 +18469,50 @@ Begin
         If UpperCase(FocusedPath) <> UpperCase(LibPath) Then Exit;
     End;
     Result := PCBServer.GetCurrentPCBLibrary;
+End;
+
+{..............................................................................}
+{ Lib_SetCurrentFootprint - make a named footprint the PCB library's current  }
+{ one, as Lib_SetCurrentComponent does for a symbol. The footprint the next  }
+{ authoring call writes into, and the one the editor shows. Nothing is       }
+{ written to the library. Params: name, library_path (optional; default the  }
+{ library in front).                                                         }
+{..............................................................................}
+Function Lib_SetCurrentFootprint(Params : String; RequestId : String) : String;
+Var
+    LibPath, Name, Problem, Was : String;
+    PcbLib : IPCB_Library;
+    Cur, Target : IPCB_LibComponent;
+Begin
+    Name := ExtractJsonValue(Params, 'name');
+    If Name = '' Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'MISSING_NAME', 'name is required');
+        Exit;
+    End;
+    LibPath := ExtractJsonValue(Params, 'library_path');
+    PcbLib := FocusPcbLibAt(LibPath);
+    If PcbLib = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_PCBLIB',
+            'No PCB library is in front, and none could be focused at "' + LibPath + '"');
+        Exit;
+    End;
+    Was := '';
+    Try
+        Cur := PcbLib.CurrentComponent;
+        If Cur <> Nil Then Was := Cur.Name;
+    Except End;
+    Target := PcbLibTarget(PcbLib, Name, Problem);
+    If Target = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NOT_FOUND', Problem);
+        Exit;
+    End;
+    Try PcbLib.Board.ViewManager_FullUpdate; Except End;
+    Result := BuildSuccessResponse(RequestId, JsonObj(JsonBool('success', True) + ','
+        + JsonStr('name', Target.Name) + ',' + JsonStr('was', Was) + ','
+        + JsonStr('library', LibPath)));
 End;
 
 { A primitive's place and size as text: two primitives with the same key    }
@@ -20621,6 +20874,46 @@ Begin
     If Trim(DbLibGlobalValue(Lines, 'QuoteTableNames')) = '0' Then Result := '';
 End;
 
+{ The quote a column name takes in a WHERE clause: the DbLib's own pair only  }
+{ when it is one an SQL dialect really quotes names with ([ ], " ", ` `),   }
+{ else none. A DbLib on MySQL over ODBC can carry another pair (YBI_DB has   }
+{ a closing and an opening curly brace), and a column wrapped in those is a  }
+{ syntax error that Altium raises as a dialog. Left picks the side returned. }
+Function DbLibColumnQuote(LeftQ : String; RightQ : String; Left : Boolean) : String;
+Var
+    Pair : String;
+Begin
+    Result := '';
+    Pair := LeftQ + RightQ;
+    If (Pair = '[]') Or (Pair = '""') Or (Pair = '``') Then
+    Begin
+        If Left Then Result := LeftQ Else Result := RightQ;
+    End;
+End;
+
+{ The quote Altium wraps table NAME in, read off the query Altium builds for  }
+{ it (GetCommandString, "Select * From <schema.>NAME <Where ...>"): one side }
+{ of a real SQL pair, else '' (the name goes bare). Left picks the side.     }
+Function DbLibCommandQuote(Cmd : String; Name : String; Left : Boolean) : String;
+Var
+    P : Integer;
+    Tail, LeftQ, RightQ : String;
+Begin
+    Result := '';
+    Tail := '';
+    P := Pos(' FROM ', UpperCase(Cmd));
+    If P > 0 Then Tail := Trim(Copy(Cmd, P + 6, Length(Cmd)));
+    P := Pos(' WHERE ', UpperCase(Tail));
+    If P > 0 Then Tail := Trim(Copy(Tail, 1, P - 1));
+    If (Name <> '') And (Length(Tail) >= Length(Name) + 2)
+        And (Copy(Tail, Length(Tail) - Length(Name), Length(Name)) = Name) Then
+    Begin
+        LeftQ := Copy(Tail, Length(Tail) - Length(Name) - 1, 1);
+        RightQ := Copy(Tail, Length(Tail), 1);
+        Result := DbLibColumnQuote(LeftQ, RightQ, Left);
+    End;
+End;
+
 Function DbLibQuoteIdent(Name : String; LeftQ : String; RightQ : String) : String;
 Var
     I : Integer;
@@ -20972,6 +21265,16 @@ Begin
                         EndAt := Pos(' ', Rest);
                         If EndAt > 0 Then RightQ := Copy(Rest, 1, EndAt - 1);
                     End;
+                    { No quote in the filter text: take the pair Altium wraps   }
+                    { the first table's name in when it builds its own query.   }
+                    { None there either leaves names bare.                      }
+                    If (LeftQ = '') And (RightQ = '') Then
+                    Begin
+                        Name := Doc.GetTableNameAt(0);
+                        Cmd := Doc.GetCommandString(0, '', '');
+                        LeftQ := DbLibCommandQuote(Cmd, Name, True);
+                        RightQ := DbLibCommandQuote(Cmd, Name, False);
+                    End;
                 End;
                 Bare := False;
                 MapNo := 0;
@@ -21124,8 +21427,6 @@ Begin
             ConnStr := DbLibGlobalValue(Lines, 'ConnectionString');
             LeftQ := DbLibGlobalValue(Lines, 'LeftQuote');
             RightQ := DbLibGlobalValue(Lines, 'RightQuote');
-            If LeftQ = '' Then LeftQ := '[';
-            If RightQ = '' Then RightQ := ']';
             TableList := DbLibTableNames(Lines);
 
             Tried := WantFields And (Trim(ConnStr) <> '') And (TableList <> '');
@@ -21256,8 +21557,6 @@ Begin
             ConnStr := DbLibGlobalValue(Lines, 'ConnectionString');
             LeftQ := DbLibGlobalValue(Lines, 'LeftQuote');
             RightQ := DbLibGlobalValue(Lines, 'RightQuote');
-            If LeftQ = '' Then LeftQ := '[';
-            If RightQ = '' Then RightQ := ']';
             TableList := DbLibTableNames(Lines);
             If TableFilter <> '' Then
             Begin
@@ -21695,8 +21994,6 @@ Begin
             ConnStr := DbLibGlobalValue(Lines, 'ConnectionString');
             LeftQ := DbLibGlobalValue(Lines, 'LeftQuote');
             RightQ := DbLibGlobalValue(Lines, 'RightQuote');
-            If LeftQ = '' Then LeftQ := '[';
-            If RightQ = '' Then RightQ := ']';
             TableList := DbLibTableNames(Lines);
             Declared := DbLibFindTab(TableList, Table);
             If Declared = '' Then
@@ -21789,12 +22086,10 @@ Begin
 
         If ErrCode = '' Then
         Begin
-            QKey := DbLibQuoteIdent(KeyField, LeftQ, RightQ);
-            If QKey = '' Then
-            Begin
-                ErrCode := 'KEY_FIELD_REFUSED';
-                ErrMsg := 'The key column name holds a character that cannot be quoted safely';
-            End;
+            { '' when the column cannot go into a WHERE safely; the lookup }
+            { then reads the table and compares here, which needs no name. }
+            QKey := DbLibQuoteIdent(KeyField, DbLibColumnQuote(LeftQ, RightQ, True),
+                DbLibColumnQuote(LeftQ, RightQ, False));
         End;
 
         If ErrCode = '' Then
@@ -21804,14 +22099,17 @@ Begin
             { does the lookup and the value never becomes SQL text.       }
             ParamWorked := False;
             Q := TADOQuery.Create(Nil);
-            Try
-                Q.Connection := Conn;
-                Q.SQL.Add('SELECT * FROM ' + QTable + ' WHERE ' + QKey + ' = :dblibkey');
-                Q.Parameters.ParamByName('dblibkey').Value := KeyValue;
-                Q.Open;
-                ParamWorked := True;
-            Except
-                ParamWorked := False;
+            If QKey <> '' Then
+            Begin
+                Try
+                    Q.Connection := Conn;
+                    Q.SQL.Add('SELECT * FROM ' + QTable + ' WHERE ' + QKey + ' = :dblibkey');
+                    Q.Parameters.ParamByName('dblibkey').Value := KeyValue;
+                    Q.Open;
+                    ParamWorked := True;
+                Except
+                    ParamWorked := False;
+                End;
             End;
             If ParamWorked Then
             Begin
@@ -22656,6 +22954,7 @@ Begin
         'set_label_format':   Result := Lib_SetLabelFormat(Params, RequestId);
         'set_label_formats':  Result := Lib_SetLabelFormats(Params, RequestId);
         'set_current_component': Result := Lib_SetCurrentComponent(Params, RequestId);
+        'set_current_footprint': Result := Lib_SetCurrentFootprint(Params, RequestId);
         'update_footprint_heights_from_3d': Result := Lib_UpdateFootprintHeightsFrom3D(Params, RequestId);
         'set_footprint_height': Result := Lib_SetFootprintHeight(Params, RequestId);
         'split_pin_functions':  Result := Lib_SplitPinFunctions(Params, RequestId);

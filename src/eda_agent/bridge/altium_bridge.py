@@ -335,6 +335,9 @@ def _close_dir_watcher(handle) -> None:
 #: Set by Claude Code in every process it starts; one per Claude process.
 CLAUDE_SOCKET_ENV = "CLAUDE_CODE_MESSAGING_SOCKET"
 
+#: The session's tag, set here for the processes this one starts.
+SESSION_ENV = "EDA_AGENT_SESSION"
+
 
 def _claude_session_tag() -> str:
     """Eight hex digits naming the Claude session this server runs under.
@@ -353,14 +356,43 @@ def _claude_session_tag() -> str:
     and Altium refused that session's writes as another's. Without the
     variable (another client), the nearest Claude process above this one,
     its pid and start time; random when there is none (a script, a test).
+
+    A server started with a cut-down environment has neither variable (a
+    script that starts its own server as an MCP client passes on only a
+    few), and when that script runs detached no Claude process is above it
+    either: each run was a new session and refused the board the run
+    before it wrote. So the variables are also read from the processes
+    above this one, nearest first, where the script itself still has them.
+
+    The tag found is put in EDA_AGENT_SESSION for the processes this one
+    starts, and is read back where Claude Code's variable is missing.
+    Nobody has to set it.
     """
     import hashlib
-    socket = os.environ.get(CLAUDE_SOCKET_ENV, "").strip()
-    if socket:
-        return hashlib.sha1(f"socket:{socket}".encode()).hexdigest()[:8]
+
+    def from_env(env) -> str:
+        socket = str(env.get(CLAUDE_SOCKET_ENV, "")).strip()
+        if socket:
+            return hashlib.sha1(f"socket:{socket}".encode()).hexdigest()[:8]
+        named = str(env.get(SESSION_ENV, "")).strip().lower()
+        if re.fullmatch(r"[0-9a-f]{8}", named):
+            return named
+        if named:
+            return hashlib.sha1(f"named:{named}".encode()).hexdigest()[:8]
+        return ""
+
+    tag = from_env(os.environ)
+    if tag:
+        return tag
     try:
         import psutil
         for parent in psutil.Process().parents():
+            try:
+                tag = from_env(parent.environ())
+            except Exception:  # noqa: BLE001 - not readable: go by its name
+                tag = ""
+            if tag:
+                return tag
             name = parent.name().lower()
             if name in ("claude.exe", "claude") or (
                     name.startswith("node") and any(
@@ -378,6 +410,7 @@ def _claude_session_tag() -> str:
 #: that is alone (ScanForRequestFile in Main.pas), and gives documents to the
 #: session that writes them.
 _SESSION_TAG = _claude_session_tag()
+os.environ[SESSION_ENV] = _SESSION_TAG
 _SEQUENCE = itertools.count(1)
 
 
@@ -613,6 +646,9 @@ class CommandResponse:
     #: ``restored`` (put back in front), ``missing`` (closed) or
     #: ``not_restored``. Absent when it was already in front.
     session_document: Optional[dict] = None
+    #: Documents the command named that it loaded: they were not open before
+    #: it (see note_opened_documents).
+    opened_documents: list = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict) -> "CommandResponse":
@@ -625,6 +661,7 @@ class CommandResponse:
             next_step=data.get("next_step") or "",
             active_document_changed=data.get("active_document_changed"),
             session_document=data.get("session_document"),
+            opened_documents=[str(d) for d in data.get("opened_documents") or []],
         )
 
 
@@ -734,6 +771,52 @@ def _session_doc_path(workspace_dir) -> Path:
     return Path(workspace_dir) / SESSION_DOCS_DIR / f"{_SESSION_TAG}.json"
 
 
+#: Folder of each session's list of the documents its commands opened.
+OPENED_DOCS_DIR = "opened_documents"
+
+
+def _opened_docs_path(workspace_dir) -> Path:
+    return Path(workspace_dir) / OPENED_DOCS_DIR / f"{_SESSION_TAG}.json"
+
+
+def read_opened_documents(workspace_dir) -> list[str]:
+    """The documents this session's commands opened, oldest first."""
+    try:
+        data = json.loads(_opened_docs_path(workspace_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [str(d) for d in data] if isinstance(data, list) else []
+
+
+def keep_opened_documents(workspace_dir, docs: list[str]) -> None:
+    """Keep ``docs`` as this session's list. Never raises: losing it only
+    leaves documents open."""
+    path = _opened_docs_path(workspace_dir)
+    try:
+        if not docs:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(docs), encoding="utf-8")
+        replace_with_retry(tmp, path)
+    except OSError:
+        pass
+
+
+def note_opened_documents(workspace_dir, opened: list[str]) -> None:
+    """Add what a reply says its command opened to this session's list."""
+    if not opened:
+        return
+    docs = read_opened_documents(workspace_dir)
+    have = {os.path.normcase(d) for d in docs}
+    for d in opened:
+        if os.path.normcase(d) not in have:
+            docs.append(d)
+            have.add(os.path.normcase(d))
+    keep_opened_documents(workspace_dir, docs)
+
+
 def read_session_doc(workspace_dir) -> tuple[str, float]:
     """The session's kept document and the file's time ('' and 0.0 if none)."""
     path = _session_doc_path(workspace_dir)
@@ -768,6 +851,29 @@ def keep_session_doc(workspace_dir, doc: str) -> float:
         return path.stat().st_mtime
     except OSError:
         return 0.0
+
+
+#: Touched in the workspace whenever Altium answers any server's call.
+ANSWER_STAMP = "keepalive.stamp"
+
+
+def _stamp_answer(workspace_dir: Path) -> None:
+    """Record that Altium answered a call just now, for every server's
+    keep-alive (_answered_within)."""
+    try:
+        (Path(workspace_dir) / ANSWER_STAMP).touch()
+    except OSError:
+        pass
+
+
+def _answered_within(workspace_dir: Path, seconds: float) -> bool:
+    """Whether Altium answered some server's call in the last ``seconds``."""
+    try:
+        age = time.time() - (Path(workspace_dir) / ANSWER_STAMP).stat().st_mtime
+    except OSError:
+        return False
+    # The file system may stamp a file a little ahead of time.time().
+    return -5.0 <= age < seconds
 
 
 class AltiumBridge:
@@ -1074,6 +1180,11 @@ class AltiumBridge:
                 else ticks_per_ping
             if tick >= due:
                 tick = 0
+                if consecutive_failures == 0 and _answered_within(
+                        self.config.workspace_dir, self.KEEPALIVE_INTERVAL):
+                    # Altium answered a call of this server or another one
+                    # within the interval: that kept the loop awake already.
+                    continue
                 try:
                     self.send_command("application.ping", timeout=5.0)
                     if consecutive_failures >= slow_after:
@@ -1862,6 +1973,8 @@ class AltiumBridge:
 
         shown = self._reshow_hidden_frame(command, request.id)
         answered = getattr(_CALL, "answered_box", None)
+        _stamp_answer(workspace_dir)
+        note_opened_documents(workspace_dir, response.opened_documents)
 
         if response.success:
             note("Command %s succeeded", command)

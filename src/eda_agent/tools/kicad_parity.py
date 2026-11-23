@@ -230,6 +230,7 @@ COVERED: dict[str, str] = {
     "sch_set_sheet_options": "kicad_sch_set_page",
     "sch_sheet_template": "kicad_sch_set_page",
     "sch_get_sheet_parameters": "kicad_sch_get_items",
+    "sch_sheet_parameters": "kicad_set_title_block",
     "sch_render_svg": "kicad_export_schematic_svg",
     # libraries
     "lib_get_installed_libraries": "kicad_lib_list_libraries",
@@ -339,6 +340,7 @@ NOT_APPLICABLE: dict[str, str] = {
     "app_get_clipboard": "Altium clipboard contents",
     "app_create_document": "Altium creates documents in an open project; KiCad's API cannot",
     "app_close_document": _NO_API,
+    "app_close_opened_documents": _NO_API,
     "app_set_active_document": _NO_API,
     "app_update_from_libraries": "Altium's update-from-libraries dialog",
     "obj_refresh_document": "KiCad redraws after every API change",
@@ -371,6 +373,7 @@ NOT_APPLICABLE: dict[str, str] = {
     "proj_lock_designator": "Altium designator lock",
     "proj_replace_component": _NO_API,
     "proj_delete_sheet": "Altium sheet removal from a project",
+    "proj_remove_parameter": "kicad_set_text_variable sets a variable; KiCad's API has no remove",
     # variants
     **{name: _VARIANT for name in (
         "proj_create_variant", "proj_copy_variant", "proj_delete_variant",
@@ -436,6 +439,7 @@ NOT_APPLICABLE: dict[str, str] = {
     "pcb_route_brief": "the brief rules the in-house router, which reads Altium boards",
     "pcb_route_round": "the in-house router reads Altium boards; KiCad has no autorouter",
     "pcb_route_simulate": "simulates the in-house router's findings on an Altium board's copper",
+    "pcb_route_review": "measures an Altium board's copper against the in-house router's brief",
     "pcb_add_teardrops": "teardrops are set in KiCad's dialog; no API call",
     "pcb_remove_teardrops": "teardrops are set in KiCad's dialog; no API call",
     "pcb_set_dielectric": _STACKUP_RO,
@@ -452,6 +456,7 @@ NOT_APPLICABLE: dict[str, str] = {
     "pcb_body": "Altium 3D bodies; KiCad footprints link model files",
     "pcb_hole_symbols": "Altium drill symbols",
     "sch_get_harness": "Altium harness wiring diagrams; KiCad has no harness documents",
+    "sch_get_active_net": "reads Altium's compiled netlist by the selected object's handle",
     "sch_place_harness_connectors": "Altium harness wiring diagrams; KiCad has no harness documents",
     "sch_place_harness_wires": "Altium harness wiring diagrams; KiCad has no harness documents",
     "pcb_net_figures": "Altium net figures",
@@ -483,6 +488,7 @@ NOT_APPLICABLE: dict[str, str] = {
     "sch_preview_template": "Altium sheet templates engine",
     # Altium-only library features
     "lib_set_current_component": "Altium editor focus",
+    "lib_set_current_footprint": "Altium editor focus",
     "lib_reload_library": "Altium library reload",
     "lib_clear_source_library": "Altium source-library links",
     "lib_set_symbol_aliases": "KiCad derived symbols replace aliases",
@@ -506,6 +512,7 @@ NOT_APPLICABLE: dict[str, str] = {
     "design_job_start": "Altium background jobs",
     "design_job_status": "Altium background jobs",
     "design_job_result": "Altium background jobs",
+    "design_job_cancel": "Altium background jobs",
     "design_read_rules_export": "reads Altium's rules export",
     "design_snapshot_inventory": "inventories Altium documents",
     "design_plan_from_sheet": "reads an Altium sheet into a plan",
