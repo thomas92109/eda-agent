@@ -16,7 +16,8 @@ from ..bridge import get_bridge
 from ..safety import refuse_altium_autorouter, refuse_process, untrusted_text_note
 from ..sch_members import member_refusals
 from .library import _mils
-from ..units import MM_PER_MIL, format_length
+from ..units import MILS_PER_MM, MM_PER_MIL, format_length
+from ..lengths import BOARD_LENGTH_PROPERTIES, board_type
 from .pin_hints import pin_location_hint
 from ..scope import ScopeError, refusal as scope_refusal, to_compact as scope_compact
 from ..scope import to_wire as scope_to_wire
@@ -256,18 +257,11 @@ def _literal_wildcard_note(filt: str) -> str:
     return ""
 
 
-#: The board object types (Utils.pas ObjectTypeFromStringPCB), by the
-#: word they share with their short spelling.
-_BOARD_TYPES = frozenset({"track", "pad", "via", "component", "arc", "fill", "text",
-                          "poly", "polygon", "region", "rule", "dimension",
-                          "splitplane", "connection", "componentbody"})
-
-
 def _mm_properties(properties: str, object_type: str) -> tuple[str, dict[str, tuple[str, bool]]]:
     """A board property asked for with _mm (X_mm, Width_mm) is the mil
     property read in millimetres. Returns the names to ask Altium for and,
     for each _mm name, its property and whether that was asked for too."""
-    if re.sub(r"[^a-z]", "", str(object_type).lower()).removeprefix("e")             .removesuffix("object") not in _BOARD_TYPES:
+    if not board_type(object_type):
         return properties, {}
     names = [n.strip() for n in str(properties).split(",") if n.strip()]
     plain = {n.lower() for n in names if not n.lower().endswith("_mm")}
@@ -296,6 +290,42 @@ def _mm_values(result: dict, in_mm: dict[str, tuple[str, bool]]) -> None:
                 obj[name] = value
             if not keep:
                 obj.pop(stem, None)
+
+
+#: A board length named with its unit in a set: Y_mm, Width_mils.
+_LENGTH_WITH_UNIT = re.compile(r"^(?P<stem>.+)_(?P<unit>mm|mils|mil)$", re.IGNORECASE)
+_BOARD_LENGTHS = {name.lower(): name for name in BOARD_LENGTH_PROPERTIES}
+
+
+def _set_in_mils(set_str: str, object_type: str) -> tuple[str, str]:
+    """``set_str`` with each board length named with its unit (Y_mm=44.55,
+    Width_mils=10) written by Altium's own name, in mils (Y=1753.937008),
+    as obj_query reads it (#444); and why it cannot be, or ''. A plain
+    name and a schematic set go as given."""
+    if not board_type(object_type):
+        return set_str, ""
+    out, seen = [], set()
+    for part in str(set_str).split("|"):
+        name, eq, value = part.partition("=")
+        m = _LENGTH_WITH_UNIT.match(name.strip()) if eq else None
+        prop = _BOARD_LENGTHS.get((m.group("stem") if m else name.strip()).lower())
+        if m and prop is None:
+            return set_str, (f"{name.strip()}: {m.group('stem')} is not a board length "
+                             f"Altium takes in mils; give it by its own name")
+        if m:
+            try:
+                mils = float(value.strip())
+                if m.group("unit").lower() == "mm":
+                    mils *= MILS_PER_MM
+                part = f"{prop}={format_length(mils)}"
+            except ValueError:
+                return set_str, f"{name.strip()}={value.strip()} is not a number"
+        if prop is not None:
+            if prop in seen:
+                return set_str, f"{prop} is given twice"
+            seen.add(prop)
+        out.append(part)
+    return "|".join(out), ""
 
 
 def _merge_items(items: Any, shared: dict[str, Any]) -> Any:
@@ -370,8 +400,23 @@ def _mark_erc_page(result: Any) -> Any:
     return result
 
 
+#: What a sheet left unsaved and open can still get wrong.
+_STALE_UNTIL_REOPENED = (
+    "Until this sheet is saved, closed and opened again, a compile or ERC "
+    "can still judge it by what it held before.")
+
+#: The reply of a tool told not to save and reopen.
+_NOT_REOPENED = {"done": False, "saved": False, "reason": "reopen=False",
+                 "until_reopened": _STALE_UNTIL_REOPENED}
+
+
 async def _reopen_sheet(bridge) -> dict[str, Any]:
     """Save, close and reopen the active sheet, and bring it back to front.
+
+    A sheet that was not written is left open as it is: a save Altium
+    declined reads ``saved`` false, and closing then would lose the work.
+    (With the Saving switch off the save command is refused, which ends
+    here the same way.)
 
     MEASURED on AD 26.11: after a sheet size change the ERC still judged
     the sheet against its old frame ("Off sheet Net Label PROBE at
@@ -386,15 +431,19 @@ async def _reopen_sheet(bridge) -> dict[str, Any]:
         path = str((active or {}).get("file_path") or "") if isinstance(active, dict) else ""
         if not path.lower().endswith(".schdoc"):
             return {"done": False, "reason": "the active document is not a saved sheet"}
-        await bridge.send_command_async("application.save_document", {"file_path": path},
-                                        timeout=60)
+        saved = await bridge.send_command_async(
+            "application.save_document", {"file_path": path}, timeout=60)
+        if isinstance(saved, dict) and saved.get("saved") is False:
+            return {"done": False, "file_path": path, "saved": False,
+                    "reason": str(saved.get("reason") or "the sheet was not written"),
+                    "until_reopened": _STALE_UNTIL_REOPENED}
         await bridge.send_command_async("application.close_document", {"file_path": path},
                                         timeout=60)
         await bridge.send_command_async("application.run_process", {
             "process_name": "WorkspaceManager:OpenObject",
             "parameters": f"ObjectKind=Document|FileName={path}"})
         await bridge.send_command_async("application.set_active_document", {"file_path": path})
-        return {"done": True, "file_path": path,
+        return {"done": True, "file_path": path, "saved": True,
                 "why": "Altium's ERC keeps a sheet's old frame until it is reopened"}
     except AltiumError as exc:
         return {"done": False, "reason": str(exc)}
@@ -741,7 +790,7 @@ def register_generic_tools(mcp):
                 part 3 of a multi-part one (else only part 1 is seen;
                 OwnerPartId 0 = shared). Anything else: INVALID_SCOPE.
             filter: Pipe-separated property=value conditions (AND), e.g.
-                "Text=VCC" or "Designator.Text=R1"; "" matches all.
+                "Text=VCC"; "" matches all. Lengths are mil in any session.
                 Numbers match as numbers ('.' or ','): Location.Y=9000.0
                 meets 9000; text matches exactly.
                 "Net!=GND" excludes; "Y>4250|Y<=5000" compares numbers;
@@ -909,9 +958,9 @@ def register_generic_tools(mcp):
             object_type: Altium object type constant (see `obj_query`)
             set: Pipe-separated assignments, e.g. "Text=NEW_NAME" or
                 "Location.X=100|Location.Y=200". Board lengths are
-                decimal mils; a non-number is reported failed, never
-                written as 0. Board properties include, besides the
-                usual geometry: HolePositiveTolerance and
+                decimal mils in any session, mm with _mm (Y_mm=44.5);
+                a non-number is reported failed, never written as 0.
+                Board properties include: HolePositiveTolerance and
                 HoleNegativeTolerance on pads and vias ("unset" when
                 none is set; Altium keeps a negative tolerance as its
                 size; IsCounterHole reads); BarCode* and Multiline* on a
@@ -1022,6 +1071,10 @@ def register_generic_tools(mcp):
         bad = filter_problem(filter)
         if bad:
             return bad_filter(bad, matched=0)
+        set, bad = _set_in_mils(set, object_type)
+        if bad:
+            return {"ok": False, "success": False, "error": "BAD_SET",
+                    "reason": f"{bad}; nothing was written", "matched": 0}
         try:
             wire_scope = scope_to_wire(scope)
         except ScopeError as exc:
@@ -1772,7 +1825,8 @@ def register_generic_tools(mcp):
                 - filter: Pipe-separated conditions, e.g. "Name=VDD".
                 - set: Pipe-separated assignments, e.g.
                   "Location.X=300|Location.Y=-100|Orientation=2". A value
-                  may contain ';' but not '|'.
+                  may contain ';' but not '|'. Board lengths as in
+                  obj_modify: mils, or mm with _mm (Y_mm=44.5).
 
         Returns:
             operations_processed, operations_skipped, total_matched, and
@@ -1821,6 +1875,11 @@ def register_generic_tools(mcp):
             bad = filter_problem(filt)
             if bad:
                 return bad_filter(bad, operations_processed=0)
+            set_str, bad = _set_in_mils(set_str, obj_type)
+            if bad:
+                return {"ok": False, "error": "BAD_SET", "reason":
+                        f"operations[{i}].set: {bad}; nothing was sent",
+                        "operations_processed": 0}
             op_strings.append(
                 f"scope={scope};object_type={obj_type};"
                 f"filter={filt};set={set_str}"
@@ -2555,6 +2614,7 @@ def register_generic_tools(mcp):
         custom_width: int = 0,
         custom_height: int = 0,
         orientation: str = "",
+        reopen: bool = True,
     ) -> dict[str, Any]:
         """Set the sheet size / template style of the active schematic.
 
@@ -2562,14 +2622,21 @@ def register_generic_tools(mcp):
         (A-E, A0-A4, Letter, Legal, Tabloid) or "Custom" with explicit
         width and height in mils. Give ``style``, ``orientation`` or both.
 
+        SAVES THE SHEET, closes it and opens it again: ERC keeps judging
+        a sheet by its old frame until then. ``reopen=False`` changes the
+        size and writes nothing. With the dashboard's Saving switch off
+        the save is refused and the sheet stays open as it is;
+        ``reopened`` says which happened.
+
         Args:
             style: Sheet size name, e.g. "A", "A3", "A4", "Letter", "Custom"
             custom_width: Custom sheet width in mils (only if style="Custom")
             custom_height: Custom sheet height in mils (only if style="Custom")
             orientation: "landscape" or "portrait"; empty leaves it as is
+            reopen: False leaves the sheet unsaved and open.
 
         Returns:
-            Dictionary confirming the style change
+            Dictionary confirming the style change, with ``reopened``.
         """
         orientation = orientation.strip().lower()
         if orientation not in ("", "landscape", "portrait"):
@@ -2587,7 +2654,8 @@ def register_generic_tools(mcp):
         bridge = get_bridge()
         result = await bridge.send_command_async("generic.set_sheet_size", params)
         if isinstance(result, dict) and result.get("success") is not False:
-            result["reopened"] = await _reopen_sheet(bridge)
+            result["reopened"] = (await _reopen_sheet(bridge) if reopen
+                                  else dict(_NOT_REOPENED))
         return result
 
     @mcp.tool()
@@ -2855,7 +2923,9 @@ def register_generic_tools(mcp):
         larger sheet size, then shifts if that is still needed. A sheet
         drawn from a template is not enlarged here: ``to_template`` names
         the same-family template to move it to. ``actions`` lists what was
-        done and the reply is the audit after it.
+        done and the reply is the audit after it. An enlarge SAVES the
+        sheet and reopens it, as sch_set_sheet_size does, unless the
+        dashboard's Saving switch is off.
         """
         from eda_agent.design.sheet_fit import Box, fit_report
 

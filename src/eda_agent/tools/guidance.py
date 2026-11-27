@@ -1505,6 +1505,28 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "note": "obj_modify on ePadObject: JumperID (0 none), SwapID_Pad, SwapID_Part.",
     },
     {
+        "task": "Place custom relief spokes on a pad or via, aimed where they should go",
+        "keywords": ("spoke", "spokes", "custom", "relief", "thermal", "pad", "via",
+                     "corner", "angle", "concave", "vertex"),
+        "when": (("spoke",), ("spokes",), ("custom", "relief"), ("relief", "corner")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["pcb_pad_relief_spokes", "pcb_pad_relief", "pcb_repour_polygons"],
+        "avoid": [],
+        "note": (
+            "A custom spoke is only a point on the pad's relief outline; Altium "
+            "runs it straight out of the outline there: square to a straight "
+            "side, along the bisector of a convex corner, along the radius of "
+            "an arc (any angle of a rounded corner's quarter turn). There is "
+            "no angle to set: to aim a spoke, pick the outline point that "
+            "faces that way. On a concave corner it is not poured as asked, "
+            "so the tool refuses it. Name points by side, corner, angle from "
+            "the pad centre, or segment:fraction from pcb_pad_relief's "
+            "outline (exact vertices of a custom pad). The pour shows them "
+            "only where the polygon connect rule lets the pad decide."
+        ),
+    },
+    {
         "task": "Reorder a project's documents or add library search paths",
         "keywords": ("order", "reorder", "document", "sheet", "search",
                      "path", "port", "entry", "names", "identifier",
@@ -1720,6 +1742,24 @@ _RECIPES: tuple[dict[str, Any], ...] = (
                  "dielectric or mask layer; pcb_add_layer takes above / below."),
     },
     {
+        "task": "Solve an impedance profile's trace width or pair gap",
+        "keywords": ("impedance", "profile", "solve", "solver", "calculate",
+                     "recalculate", "width", "gap", "ohm", "field"),
+        "when": (("impedance", "solve"), ("impedance", "solver"),
+                 ("impedance", "calculate"), ("impedance", "recalculate"),
+                 ("profile", "width")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["pcb_impedance_profile", "pcb_impedance_profile_layer",
+                "pcb_compute_impedance"],
+        "avoid": [("pcb_calc", "a closed-form estimate, not Altium's field solver")],
+        "note": ("Set the profile and enable its layers, then pcb_compute_impedance "
+                 "runs the Layer Stack Manager's solver and writes the widths, gaps "
+                 "and impedances into the board. Each line solves what its mode "
+                 "says (width, gap or impedance); a newly enabled layer solves its "
+                 "width."),
+    },
+    {
         "task": "The Layer Stack Manager shows old values after a scripted stack change",
         "keywords": ("manager", "stale", "old", "values", "sync", "resync"),
         "when": (("stack", "manager", "old"), ("stack", "manager", "stale"),
@@ -1778,17 +1818,20 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "note": "Altium's own zone (\"3B\") for each object on the active sheet.",
     },
     {
-        "task": "Set the board's snap, track, via or visible grid",
+        "task": "Set the board's snap, track, via or visible grid, or its colours and styles",
         "keywords": ("grid", "snap", "track", "via", "visible", "dot",
-                     "board"),
+                     "board", "colour", "color", "style", "fine", "coarse"),
         "when": (("board", "grid"), ("snap", "grid"), ("track", "grid"),
-                 ("via", "grid")),
+                 ("via", "grid"), ("grid", "colour"), ("grid", "color"),
+                 ("grid", "style")),
         "document_kind": "board",
         "backends": ("altium",),
         "use": ["pcb_set_grids"],
         "avoid": [("obj_set_grid", "sets the schematic's grid, not the board's")],
         "note": ("Mils. Every value is read back; the grid for moving parts "
-                 "follows the snap grid."),
+                 "follows the snap grid. fine_color / coarse_color and "
+                 "fine_style / coarse_style (lines, dots, none) set how the "
+                 "visible grid is drawn; a .PcbLib in front is acted on."),
     },
     {
         "task": "Export one placed part's 3D model to STEP",
@@ -2041,7 +2084,8 @@ _RECIPES: tuple[dict[str, Any], ...] = (
             "pcb_get_copper(kinds=..., layer=..., selected=...) reads one "
             "layer of one kind in a second or two; every kind of a busy "
             "board takes minutes, and each page walks the board again. "
-            "Lengths are internal units (coord_per_mil in the reply), "
+            "Lengths are internal units (coord_per_mil in the reply, "
+            "coord_per_mm in a mm session), "
             "positions absolute."),
     },
     {

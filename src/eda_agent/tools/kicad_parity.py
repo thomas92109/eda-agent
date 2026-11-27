@@ -342,6 +342,8 @@ NOT_APPLICABLE: dict[str, str] = {
     "app_close_document": _NO_API,
     "app_close_opened_documents": _NO_API,
     "app_set_active_document": _NO_API,
+    "app_set_active_project": _NO_API,
+    "app_get_project_files": _NO_API,
     "app_update_from_libraries": "Altium's update-from-libraries dialog",
     "obj_refresh_document": "KiCad redraws after every API change",
     "sch_reload_document": "the schematic editor has no reload call; revert it in KiCad",
@@ -404,6 +406,7 @@ NOT_APPLICABLE: dict[str, str] = {
     "app_document_owners": "sessions sharing one running Altium; KiCad boards are files each session opens itself",
     "app_claim_document": "sessions sharing one running Altium; KiCad boards are files each session opens itself",
     "app_release_document": "sessions sharing one running Altium; KiCad boards are files each session opens itself",
+    "app_edited_documents": "the bridge's record of what a running Altium holds unsaved; KiCad boards are plain files",
     "pcb_get_room_rules": "Altium rooms",
     "pcb_get_impedance_profiles": "Altium impedance profiles",
     "pcb_impedance_profile": "Altium impedance profiles",
@@ -446,6 +449,7 @@ NOT_APPLICABLE: dict[str, str] = {
     "pcb_apply_stackup_template": _STACKUP_RO,
     "pcb_modify_layer": _STACKUP_RO,
     "pcb_move_layer": _STACKUP_RO,
+    "pcb_compute_impedance": "KiCad's impedance calculator is a separate tool with no API",
     "pcb_check_stackup": _STACKUP_RO,
     "pcb_create_nets_from_list": "nets come from the schematic; the API cannot add a net",
     "pcb_delete_net": "nets come from the schematic; the API cannot remove a net",
@@ -521,6 +525,7 @@ NOT_APPLICABLE: dict[str, str] = {
 }
 
 GAPS: dict[str, str] = {
+    "lib_create_electrode": "KiCad has custom pads; the electrode outlines are not sent to them yet",
     "pcb_drc_rules": "no tool keeps an approved copy of a KiCad board's rules or compares a DRC against it",
     "pcb_pad_relief": "a KiCad pad carries its own zone connection, spoke width, gap and spoke angle; no tool sets them yet",
     "app_screenshot": "no view capture in the API; would need OS window capture",
@@ -574,6 +579,9 @@ GAPS: dict[str, str] = {
     "lib_set_footprint_height": "KiCad has no footprint height field; a property could hold it",
     "lib_set_model_name": "model path is set with kicad_lib_set_footprint_properties",
     "lib_set_pad_properties": "pad edits in library files not written",
+    "rows_list_kinds": "the rows commands are Altium bridge commands; not written for KiCad",
+    "rows_read": "the rows commands are Altium bridge commands; not written for KiCad",
+    "rows_write": "the rows commands are Altium bridge commands; not written for KiCad",
     "lib_set_pin_owner_part": "moving a pin between units not written",
     "lib_set_symbol_parts": "unit count change not written",
     "lib_split_pin_functions": "not written",

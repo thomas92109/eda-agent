@@ -1,4 +1,4 @@
-# Release verification: 2026.11.23.1
+# Release verification: 2026.11.26.1
 
 Unless a section records live verification explicitly, the Pascal below has
 been checked by FPC and the linter but **not executed by Altium's DelphiScript engine**. The two are not the
@@ -83,7 +83,7 @@ works elsewhere cannot be an undeclared identifier:
 | 34, pad setter | `SetState_Cache` on a library pad | yes, `Lib_AddFootprintPads` | low |
 | 34, arc mirror | `StartAngle`, `EndAngle` written on a placed arc | yes, `Lib_AddSymbolArc` | low |
 | 35, footprint switch | `SetState_CurrentComponent` on the library, away from the target and back | yes, `Lib_Link3DModel` | low |
-| 35, freeing a removed primitive | `DestroyPCBObject` on a primitive just removed, inside the open iterator | no, nowhere | medium, a freed primitive used again takes the loop down; ran 25 cycles live without a fault |
+| 35, freeing a removed primitive | `DestroyPCBObject` on a primitive just removed, inside the open iterator | only by `PCB.pas` (step 91), on a primitive never added to a board | medium, a freed primitive used again takes the loop down; ran 25 cycles live without a fault |
 | 35, temporary holder | `GetUniqueCompName`, `DestroyPCBLibComp` on a footprint made for the delete | no, nowhere | low, ran live in a single-footprint library |
 | 36, body layer | `Layer` written on a library 3D body | yes, `PCB_Place3DBody` | low |
 | 36, mechanical check | `IsMechanicalLayer` on LayerUtils | no, nowhere | high, a wrong member stops the loop; ran live, and used by scripts in reference/ |
@@ -98,7 +98,7 @@ works elsewhere cannot be an undeclared identifier:
 | 32, footprint on a placed part | `ModelName` on a footprint implementation | yes, `Lib_SetModelName` | medium, now on a placed part rather than a library symbol |
 | 32, footprint link name | `EntityName` on a model datafile link | yes, `Lib_NormalizeImplementations` | low |
 | 37, via tenting | `SetState_IsTenting_Top`, `SetState_IsTenting_Bottom` on a footprint via | yes, `PCB_SetViaTenting` | low, written and read back live both ways; dropped silently unless the mask is manual |
-| 37, paste flag | `SetState_IsTopPasteEnabled` on a library pad | no, nowhere | low, written and read back live both ways; dropped silently unless the paste is manual |
+| 37, paste flag | `SetState_IsTopPasteEnabled` on a library pad | only by `RowsPadVia.pas`, the rows pad writer, itself new | low, written and read back live both ways; dropped silently unless the paste is manual |
 | 37, manual first | `SolderMaskExpansionValid`, `PasteMaskExpansionValid` set before the flag | yes, `PCB_SetViaSoldermaskRelief` | low |
 | 37, via sizes | `SizeOnLayer` written on a via, `HoleSize` | yes, `PCB.pas` | medium, the size write is new on a via; read back live in mm |
 | 37, grid switches | `SnapGridOn`, `VisibleGridOn` on a schematic | no, nowhere | low, switched off and on live and read back |
@@ -237,7 +237,7 @@ works elsewhere cannot be an undeclared identifier:
 | 62, net name display | `ShowNetName` on a power port, off-sheet connector or port | yes, `Gen_PlacePowerPort` (power ports) | low, one object; ran live, saved and reopened |
 | 62, off-sheet connector side | `CrossSheetStyle` on an off-sheet connector, through obj_modify; the placer's side option wrote a sheet entry's member and stopped the loop, and now writes this | yes, `Gen_PlaceCrossSheetConnector` | low, one object; ran live, saved and reopened |
 | 62, port height | `Height` on a port, in mils | yes, `Library.pas` (a footprint's height, not a port) | low, one object; ran live, saved and reopened |
-| 62, shape transparency and line style | `Transparent` on a rectangle or ellipse, `LineStyle` on a line or rectangle | no, nowhere | low, one object; ran live, saved and reopened; types that drop them on save are refused |
+| 62, shape transparency and line style | `Transparent` on a rectangle or ellipse, `LineStyle` on a line or rectangle | only by `RowsSchGraph.pas` (lines and polylines), itself new | low, one object; ran live, saved and reopened; types that drop them on save are refused |
 | 63, flight time | `MaximumFlightTime` on a Flight Time rising or falling rule | no, nowhere | low, one rule; ran live, read back and in Altium's descriptor |
 | 63, impedance limits | `Minimum`, `Maximum` on an Impedance rule | no, nowhere | low, one rule; ran live, read back and in Altium's descriptor |
 | 63, length limits | `MinLimit`, `MaxLimit` on a Length rule | yes, `PCB_CreateDesignRule` (hole size) | low, one rule; ran live, read back and in Altium's descriptor |
@@ -258,6 +258,10 @@ works elsewhere cannot be an undeclared identifier:
 | 88, text visibility and a batch move | `NameOn`, `CommentOn` through obj_modify on a placed part | yes, `PCB.pas` (pcb_set_text_visibility, copy placement) | low, display only; ran live, the designator then read hidden |
 | 89, grids, references, layer copper, title block | `SetProperty_QuadrantSizeX`, `SetState_RefTopLayer`, `CopperThickness`, `SetState_TitleBlockOn` on a grid, an impedance line, a new layer and a sheet | partly, `PCB_ModifyLayer` writes the copper thickness | low; grid size and references change no copper, ran live on scratch copies and read back |
 | 90, DbLib quote, parts removed from the middle | `CurrentPartID` before a library Remove Part | yes, `Library.pas` (Lib_SetSymbolParts removes the last part the same way) | low; each removal is checked against every other part's pins and objects, ran live on a scratch library |
+| 91, clearance table, silk-to-mask choice, uncoupled run | `SetClearance`, `GetClearance` on a Clearance rule with two primitives made for the call and destroyed; `SetState_IsClearanceToExposedCopper` on a Silk To Solder Mask rule; `MaxUncoupledLength` on an existing pair rule | partly, `PCB_CreateDesignRule` (the uncoupled length on create) | low; rule values only, each read back; ran live on a scratch copy and closed without saving |
+| 92, grid look, impedance solve, custom pad spokes | `SetProperty_Color`, `SetProperty_ColorLarge` on the default grid inside `BeginUpdate` / `EndUpdate`; `ComputeImpedance` and `ApplyToPcb` on the Layer Stack Manager's document; `ImpedanceProfileId` on width and pair rules after a model load | only by `PCB.pas` (pcb_set_grids, pcb.compute_impedance), each new | low; display settings and the manager's own solve and apply, read back; ran live on a scratch copy |
+| 93, custom pad shape | `LinkCustomShape` with a region never added to the footprint, then `HasCustomShapes` | no, nowhere | medium, a new route; ran live, saved, closed and reopened with the shape kept |
+| 94, sensor electrodes | `LinkCustomShape` (step 93) and the top paste opening through lib_set_pad_properties | yes, `Library.pas` (steps 93 and the pad properties writer) | low; no new identifier, each pattern ran live on a scratch library with paste read back off |
 
 Steps 5 and 2 are the ones that justify a live session. The bottom rows
 write properties this codebase already exercises, so they are checking
@@ -432,8 +436,8 @@ objects you can delete afterwards.
 app_ping
 ```
 
-Expect `altium_script_version` = `2026.11.23.1`, `version_match` =
-`true`, and `mcp_server_version` = `0.8.2`.
+Expect `altium_script_version` = `2026.11.26.1`, `version_match` =
+`true`, and `mcp_server_version` = `0.8.3`.
 
 Those are two different versions and they fail differently.
 `altium_script_version` is the Pascal that Altium compiled;
@@ -4450,7 +4454,7 @@ No new Altium identifier: `IDatabaseLibDocument.GetCommandString`,
 `ISch_Lib.SetState_CurrentSchComponentRemovePart` and
 `ISch_Component.CurrentPartID` were already in use.
 
-Verified live on AD 26.12.2.8, script 2026.11.23.1, on scratch files:
+Verified live on AD 26.12.2.8 on scratch files:
 
 1. A SQLite DbLib (MSDASQL, SQLite3 ODBC Driver) with a table named
    `Amp-Parts` and key column `Part Number`, in three copies: quotes
@@ -4469,6 +4473,110 @@ Verified live on AD 26.12.2.8, script 2026.11.23.1, on scratch files:
    reads part 2's pins. `part=1` reached; `part=9` `PART_NOT_REACHED`.
 5. `obj_count ePin Designator=7` with `lib_component:NAME@1`, `@3`, `@2`:
    0, 1, 0 (all 0 before the fix).
+
+## 91. A Clearance rule's table by object kind, the silk-to-mask choice, a pair's uncoupled run, a single new pin
+
+New Altium identifiers: `IPCB_ClearanceConstraint.GetClearance` /
+`SetClearance` (two primitives made for the call, never on the board) and
+`IPCB_SilkToSolderMaskClearanceRule.GetState_IsClearanceToExposedCopper` /
+`SetState_IsClearanceToExposedCopper`. `MaxUncoupledLength` was already
+written on create.
+
+Verified live on AD 26.12.2.8 on a scratch copy of
+a board and of a library, closed without saving:
+
+1. `pcb_get_rule_properties Clearance`: 45 cells, all 3.937 mil (the
+   0.1 mm gap), and `scope_1`, `scope_2`, `comment`.
+2. `object_clearances_mils={"Track-SMDPad": 4, "Text-*": 3.5}`: 10 cells
+   written, Track-SMDPad 4 and every Text cell 3.5 read back, the rest
+   unchanged. `{"Arc-Arc": 6}` changed Arc-Arc alone, so arcs are a kind
+   of their own. On the Width rule: `WRONG_RULE_KIND`.
+3. `clearance_to_exposed_copper=false` on a Silk To Solder Mask rule:
+   `false` read back, and `pcb_get_rule_properties` reads `false`.
+4. `dp_max_uncoupled_length_mils=250` on a Differential Pairs Routing
+   rule: 250 read back.
+5. `library.add_pin` at 500, -300 on a symbol: `lib_get_pin_list` reads
+   the pin at 500, -300 (0, 0 before the fix).
+
+## 92. A record of unsaved documents, documents named by path, a woken poll loop, rows, grids, the impedance solver
+
+Each defect was run first on the code before the change, then on the
+change, on AD 26.12.2.8 with scratch copies of a project and two
+libraries:
+
+1. Instructions: 4,843 characters before (Altium, minimal tools), cut at
+   4,096 by the client; 4,083 after.
+2. `obj_modify set="Y1_mm=..."` in a mm session: refused as unknown
+   before, written after.
+3. A footprint description set through the API on a PcbLib: Altium's
+   `modified` read false before and after; `app_edited_documents` now
+   lists the library with the command that edited it.
+4. Altium's private memory over three idle minutes: +25.6 MB with the
+   timer loop, -1.6 MB with the woken loop. A client that does not wake
+   the loop waited about 2 s a call on the woken loop; it now brings the
+   loop back to the active rate and is answered in about 140 ms.
+5. `app_set_active_document` with a file name two open projects share:
+   refused, saying so; with a name one open document has: brought to the
+   front.
+6. `pcb_set_grids` fine #FF0000 dots, coarse #00FF00 lines: read back.
+7. `rows_read` board tracks on the top layer: 2,795 scanned, rows with
+   ids, in 0.7 s.
+8. `pcb_compute_impedance` on a 90 ohm pair profile on the top layer over
+   Mid-Layer 1: the width solved to 13.84 mil (90.04 ohm); with
+   `modes` solving the gap, 5.98 mil (89.96 ohm), the mode read back.
+9. Footprint track, via and region added to a new footprint without the
+   footprint broadcast, saved, closed and reopened: all three read back.
+10. `proj_annotate` on three sub-parts of one dual inverter at `U?`: U1,
+    U2 and U3 before; after, with two more sub-parts of a second device,
+    U1 holds parts 3, 1 and 2 and U2 parts 1 and 2.
+
+Not reproduced here: the zoom to an off-sheet connector found it before
+the change too (reported on AD 26.1); the pad crash on a blank PcbLib
+(reported on AD 26.10). Not run live: a design rule linked to an
+impedance profile across a stack load (no tool links a rule to a
+profile), and spokes aimed at a concave corner (no tool makes a custom
+pad).
+
+## 93. A footprint pad whose copper is an outline
+
+New Altium identifiers: `IPCB_Pad4.LinkCustomShape` and
+`HasCustomShapes`. The outline is drawn as a region the way
+lib_add_footprint_regions draws one, never added to the footprint, and
+linked to the pad as its custom shape.
+
+Verified live on AD 26.12.2.8, on a scratch copy of
+a library:
+
+1. An L outline (80 x 60 mil, a 20 mil leg): the pad reads `custom`,
+   Altium draws the L, and after save, close and reopen the pad still
+   reads `custom` with no region left in the footprint.
+2. A comb outline with three fingers: one custom pad.
+3. A 100 mil square under a half circle of radius 50 mil: 100 x 150 mil.
+   Altium keeps the arc as straight facets, about 1 mil from the true arc
+   at that radius.
+4. A thru-hole custom pad: a hexagon 3.0 x 2.6 mm with `hole_size`
+   1.0 mm reads `custom`, Multi Layer, hole 1.0 mm; seen from below in
+   3D the hexagon is copper on the bottom side too, and after save,
+   close and reopen it still reads `custom` with its hole (AD 26.12).
+5. An L outline with no x, y: the anchor lands inside the copper, not
+   in the notch where the outline's box has its middle.
+
+## 94. Sensor electrodes as custom-shaped pads
+
+No new Altium identifier: lib_create_electrode makes the footprint, its
+custom pads (step 93) and, for a meander, its tracks, then turns paste off
+on each pad through lib_set_pad_properties.
+
+Verified live on AD 26.12.2.8, on a scratch copy of
+a library, each looked at in Altium:
+
+1. Interdigitated, 8 fingers a side, 0.2 mm fingers and gaps, 5 mm long:
+   two custom pads, combs interleaved, 0.2 mm measured, about 1.7 pF
+   estimated on FR-4.
+2. Slider, 5 segments with two teeth each side: five pads, 0.5 mm apart.
+3. Wheel, 3 sectors, 20 mm across with an 8 mm hole: three pads, straight
+   0.5 mm gaps.
+4. Meander, 6 runs of 10 mm: two pads and 11 tracks.
 
 ## Still open, and not blocking
 
