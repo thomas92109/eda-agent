@@ -470,6 +470,7 @@ NOT_APPLICABLE: dict[str, str] = {
     "pcb_trim_extend_track": "Altium interactive track trim",
     "pcb_place_pad": "free pads: KiCad 10.0's API creates pads only inside footprints",
     "pcb_place_pads": "free pads: KiCad 10.0's API creates pads only inside footprints",
+    "pcb_place_custom_pads": "free pads: KiCad 10.0's API creates pads only inside footprints",
     "pcb_place_thieving_pads": "free pads: KiCad 10.0's API creates pads only inside footprints",
     "pcb_make_paste_grid": "free pads: KiCad 10.0's API creates pads only inside footprints",
     # Altium-only schematic objects
@@ -489,6 +490,7 @@ NOT_APPLICABLE: dict[str, str] = {
     "sch_generate_toc": "Altium table of contents",
     "sch_reference_zones": "Altium reference zones",
     "sch_draw_template": "Altium sheet templates engine",
+    "sch_save_copy_as": "KiCad's schematic API has no save-copy call",
     "sch_preview_template": "Altium sheet templates engine",
     # Altium-only library features
     "lib_set_current_component": "Altium editor focus",

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 from datetime import datetime, timezone
 from decimal import Decimal as D
 
@@ -395,6 +396,28 @@ def test_cache_only_on_an_empty_cache_asks_nobody(credentials, tripwire):
         assert out["distributors"][name]["not_cached"] == 2
         assert out["distributors"][name]["read_now"] == 0
     assert any(w.startswith("cache_only:") for w in out["warnings"])
+
+
+def test_budget_json_arguments_preserve_part_numbers_and_quantities(credentials, tripwire):
+    from eda_agent.server import mcp
+
+    name = "part_purchasing_budget_export_csv"
+    line = dict(_UNCACHED_LINE, part_number="001234", quantity=2,
+                designators=["R9", "R10"])
+    args = {"lines": json.dumps([line]), "assemblies": "3", "cache_only": True}
+    results = []
+    for unit in ("mil", "mm"):
+        reply = asyncio.run(mcp.call_tool(name, {**args, "length_units": unit}))
+        result = reply[1] if isinstance(reply, tuple) else json.loads(reply[0].text)
+        assert result["ok"], result
+        results.append(budget_rows(result))
+
+    assert tripwire == []
+    assert results[0] == results[1]
+    row = results[0][0]["001234"]
+    assert row["BOM Qty"] == "2"
+    assert row["Required Qty"] == "6"
+    assert row["Price Source"] == "missing"
 
 
 def test_cache_only_prices_from_the_cache_and_asks_nobody(recorded,
