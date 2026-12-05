@@ -62,6 +62,8 @@ NOT_TOOLS: dict[str, str] = {
     "sch_arc": "an object_type of obj_query",
     "part_number": "a column identifier of the BOM CSV exports and a field "
                    "of a BOM line",
+    "lib_ref": "a field of the rows kind project/part (ROWS_CONTRACT.md)",
+    "part_locked": "a field of the rows kind project/part (ROWS_CONTRACT.md)",
     # The namespace PREFIXES, which the readme names when explaining
     # that a tool's prefix tells you which document it acts on. They
     # end in an underscore precisely because they are not whole names.

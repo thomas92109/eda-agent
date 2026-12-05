@@ -13,7 +13,7 @@ Const
     // returns, mismatch means Altium is running a stale compiled script
     // (DelphiScript caches compiled units until the script project is
     // reopened or Altium is restarted).
-    SCRIPT_VERSION = '2026.11.28.4';
+    SCRIPT_VERSION = '2026.12.04.1';
 
     // How far up the mechanical layers a pair tidy looks. Altium allows 1024,
     // and checking every combination of those is a million probes for a stack
@@ -1909,6 +1909,7 @@ Var
     ServerDoc : IServerDocument;
     Path : String;
     AgeBefore, AgeAfter : Integer;
+    NowBefore : Integer;
 Begin
     If Doc = Nil Then Exit;
     Try
@@ -1965,6 +1966,8 @@ Begin
         SaveAttempts := SaveAttempts + 1;
         AgeBefore := -1;
         Try AgeBefore := FileAge(Path); Except AgeBefore := -1; End;
+        NowBefore := -1;
+        Try NowBefore := DateTimeToFileDate(Now); Except NowBefore := -1; End;
         Try ServerDoc.SetModified(True); Except { the file age below decides } End;
         Try ServerDoc.DoFileSave(''); Except { the file age below decides } End;
         { Once written, a document has nothing pending until the next edit. }
@@ -1976,7 +1979,15 @@ Begin
         Begin
             ForgetDocEdited(Path);
             EdForget(Path, 'S');
-        End;
+        End
+        Else If (AgeAfter < 0) Or (AgeBefore <> NowBefore) Then
+            { NOT WRITTEN: the file's age did not move, so the save raised  }
+            { or was declined. Altium's own error box says so on screen and }
+            { clears Modified, so the age is the only witness. The age has  }
+            { a two-second step: a file already written in the step the     }
+            { save began in would look the same saved again, so that one is }
+            { not reported.                                                 }
+            NoteWriteFailed('save:' + ExtractFileName(Path));
 End;
 
 { Write the project FILE itself. Adding or removing a document changes the  }
@@ -2627,6 +2638,39 @@ Begin
     Try SaveProjectMembers(Workspace.DM_FreeDocumentsProject); Except End;
 End;
 
+{ SaveProjectSheets - before a forced compile, save the schematic sheets  }
+{ and harness files of ONE project that the editor marks modified or a    }
+{ tool edited. Nothing else is written: not the project file, its boards  }
+{ or libraries, another project's documents or a free document. A forced  }
+{ netlist read of one project used to save every open project. The       }
+{ Saving switch holds these back like any other save. SaveAttempts says   }
+{ how many were written.                                                  }
+Procedure SaveProjectSheets(Project : IProject);
+Var
+    J : Integer;
+    Doc : IDocument;
+    Ext, Scope : String;
+Begin
+    SaveAttempts := 0;
+    If Project = Nil Then Exit;
+    SavePassSeen := '';
+    Scope := SaveScope;
+    SaveScope := 'edited';
+    Try
+        For J := 0 To Project.DM_LogicalDocumentCount - 1 Do
+        Begin
+            Doc := Project.DM_LogicalDocuments(J);
+            If Doc = Nil Then Continue;
+            Ext := '';
+            Try Ext := UpperCase(ExtractFileExt(Doc.DM_FullPath)); Except End;
+            If (Ext = '.SCHDOC') Or (Ext = '.HARNESS') Then
+                SaveOneDocByDocRef(Doc);
+        End;
+    Finally
+        SaveScope := Scope;
+    End;
+End;
+
 {..............................................................................}
 { Resolve workspace directory.                                                  }
 {                                                                                }
@@ -3248,6 +3292,15 @@ Begin
     Inc(SheetsSeen);
     Try Result := SchServer.GetSchDocumentByPath(Path); Except Result := Nil; End;
     If Result = Nil Then Inc(SheetsSkipped);
+End;
+
+{ A sheet ProjectSheet counted as skipped that the caller read another way   }
+{ (from the compiled model): it comes off the count. The counter is changed  }
+{ only here, in its own unit: Dec on it from another unit stops the script   }
+{ with "Variable not defined" when the project is compiled.                  }
+Procedure SheetReadAnotherWay(Dummy : Integer);
+Begin
+    If SheetsSkipped > 0 Then Dec(SheetsSkipped);
 End;
 
 { The reply with the sheet counts added when a project-wide read skipped a   }

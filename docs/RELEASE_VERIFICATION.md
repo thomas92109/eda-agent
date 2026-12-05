@@ -1,4 +1,4 @@
-# Release verification: 2026.11.28.4
+# Release verification: 2026.12.04.1
 
 Unless a section records live verification explicitly, the Pascal below has
 been checked by FPC and the linter but **not executed by Altium's DelphiScript engine**. The two are not the
@@ -84,7 +84,7 @@ works elsewhere cannot be an undeclared identifier:
 | 34, arc mirror | `StartAngle`, `EndAngle` written on a placed arc | yes, `Lib_AddSymbolArc` | low |
 | 35, footprint switch | `SetState_CurrentComponent` on the library, away from the target and back | yes, `Lib_Link3DModel` | low |
 | 35, freeing a removed primitive | `DestroyPCBObject` on a primitive just removed, inside the open iterator | only by `PCB.pas` (step 91), on a primitive never added to a board | medium, a freed primitive used again takes the loop down; ran 25 cycles live without a fault |
-| 35, temporary holder | `GetUniqueCompName`, `DestroyPCBLibComp` on a footprint made for the delete | no, nowhere | low, ran live in a single-footprint library |
+| 35, temporary holder | `GetUniqueCompName`, `DestroyPCBLibComp` on a footprint made for the delete | only by `Library.pas` and `RowsCreate.pas`, each on its own holder footprint | low, ran live in a single-footprint library |
 | 36, body layer | `Layer` written on a library 3D body | yes, `PCB_Place3DBody` | low |
 | 36, mechanical check | `IsMechanicalLayer` on LayerUtils | no, nowhere | high, a wrong member stops the loop; ran live, and used by scripts in reference/ |
 | 36, assembly text | `UnderlyingString`, `Size`, `Width` on a new library text | yes, `Lib_AddFootprintText` | low |
@@ -264,6 +264,12 @@ works elsewhere cannot be an undeclared identifier:
 | 93, board custom pads | `LinkCustomShape` and `HasCustomShapes` on a free pad on a board, its region never added to the board | yes, `Library.pas` (the footprint route, step 93) | low; the footprint's call on a board pad, ran live on a scratch board, saved and read back |
 | 93, custom pad arc edges | `GetState_RegionShapeOnLayer` on the pad just made, its shape's segments counted | no, read only, by `Library.pas` (`PadShapeArcEdges`, called by both routes) | low, a read inside Try, -1 when it fails; ran live on a scratch board and library |
 | 94, sensor electrodes | `LinkCustomShape` (step 93) and the top paste opening through lib_set_pad_properties | yes, `Library.pas` (steps 93 and the pad properties writer) | low; no new identifier, each pattern ran live on a scratch library with paste read back off |
+| 97, fill and region mask values | `SetState_SolderMaskExpansion`, `SetState_PasteMaskExpansion` on a fill or region | no, nowhere | high, can stop Altium (assigning the expansion on a fill did, in an old script); the setter ran live on a scratch board and library with no fault |
+| 97, fill and region mask modes | `SetState_SolderMaskExpansionMode`, `SetState_PasteMaskExpansionMode`, `GetState_SolderMaskExpansionMode`, `GetState_PasteMaskExpansionMode` on a fill or region | no, nowhere | medium; ran live, kept over save and reopen |
+| 97, paste tick | `SetState_PasteMaskEnabled`, `GetState_PasteMaskEnabled` on a fill or region | no, nowhere | low; ran live: without it Altium saved a manual paste as no paste mask |
+| 97, free primitive | `IsFreePrimitive` on any board object | no, nowhere | none, read only |
+| 98, via IPC-4761 type | `ViaStructureType` written on a board via and a footprint via, read back through `ViaStructure.StructureType` | no, new (the read members were already used by pcb.via_structures) | medium, a new member; ran live on AD 26.12 on scratch copies (rows, set_via_properties, add_footprint_vias), kept after save and reopen; not tried on AD 25 |
+| 99, directive names | `Name` on a parameter set and a probe, through the generic writer | yes, `NewParamSet` writes it on a parameter set | low; ran live on AD 26.12, read back; not run on AD 25 |
 
 Steps 5 and 2 are the ones that justify a live session. The bottom rows
 write properties this codebase already exercises, so they are checking
@@ -438,7 +444,7 @@ objects you can delete afterwards.
 app_ping
 ```
 
-Expect `altium_script_version` = `2026.11.28.4`, `version_match` =
+Expect `altium_script_version` = `2026.12.04.1`, `version_match` =
 `true`, and `mcp_server_version` = `0.8.3`.
 
 Those are two different versions and they fail differently.
@@ -4593,6 +4599,144 @@ a library, each looked at in Altium:
    0.5 mm gaps.
 4. Meander, 6 runs of 10 mm: two pads and 11 tracks.
 
+## 95. A forced compile saves only its own project's sheets
+
+No new Altium identifier: `SaveProjectSheets` (`Main.pas`) walks the
+target project's members and hands each schematic sheet and harness file
+to the existing `SaveOneDocByDocRef` in its edited-only scope, so only a
+document the editor marks modified or a tool edited is written, and the
+Saving switch holds it back as before. `ForceRecompileIfRequested` and
+`Proj_ForceRecompile` call it instead of `SaveAllDirty`.
+`proj_force_recompile` takes an optional `project_path` and reports
+`sheets_saved`. No file is opened to decide what to save.
+
+Reproduced first on the previous script, AD 26.12.2.8, with only scratch projects
+open: unsaved edits in project A's sheet, project B's sheet and a free
+schematic, then `proj_get_nets` on A with `force_recompile`. It saved B's
+sheet, the free schematic, a free board and three documents of two other
+open projects.
+
+Verified live on the script of that change, same Altium, file times compared before and
+after each call:
+
+1. The same three edits, the same call on A: A's sheet written, B's sheet
+   and the free schematic left unsaved, nothing else among 996 watched
+   files changed.
+2. A 30-document project with device sheets and harness files, one sheet
+   and its board edited, `proj_force_recompile` with its `project_path`:
+   the sheet (and Altium's own preview of it) written, the board not,
+   `sheets_saved` 1, compiled.
+
+## 96. A save that writes nothing is reported
+
+No new Altium identifier: `SaveOneDocByDocRef` (`Main.pas`) already read
+the file's age before and after `DoFileSave`; when it did not move, the
+document is now named in the reply's `writes_failed_at` (`save:<file>`)
+through the existing `NoteWriteFailed`. Altium clears `Modified` after a
+save it could not write, so the age is the only witness. A file already
+written in the two-second step the save began in is not reported, as a
+second save would leave the same age.
+
+Reproduced first on the previous script, AD 26.12.2.8: a scratch sheet
+made read-only, edited, `proj_force_recompile` with its `project_path`.
+Altium showed "Access to the path ... is denied", the file was not
+written, and the reply said `sheets_saved` 1 with no warning.
+
+Verified live on the script that added the warning, same Altium and sheet:
+
+1. Read-only: the file not written, the reply `writes_failed` 1 with
+   `save:ASheet.SchDoc`.
+2. Writable again, about a second later: the file written, no
+   `writes_failed`; the other project's sheet and the free schematic
+   unchanged.
+
+## 97. Draw modes, the display unit, fill and region masks, picks, layer facts, the command launcher, physical designators
+
+New Altium identifiers: `DrawMode` on the PCB system options;
+`DisplayUnit` written on a board; on a fill and a region
+`SetState_SolderMaskExpansion` / `SetState_PasteMaskExpansion`, the mode
+getters and setters and `GetState_PasteMaskEnabled` /
+`SetState_PasteMaskEnabled`; `IsFreePrimitive` on any board object;
+`ChooseLocation`, `GetObjectAtCursor` and
+`GetObjectAtXYAskUserIfAmbiguous` on a board; `String2Layer`,
+`SignalLayerCount`, `LayerIsUsed` and the electrical layer iterator;
+`Client.CommandLauncher.LaunchCommand`; `DM_FullPhysicalDesignator` and
+the full logical and calculated designators per physical document.
+
+Verified live on AD 26.12.2.9 on scratch copies of a board, a PCB library
+and a flat project, each closed without saving unless a step below saves
+it:
+
+1. Draw modes: all eleven kinds read; track draft and via hidden read back
+   by a second call, every other kind unchanged, all put back. A kind or
+   a mode not offered is refused before anything is written, and a good
+   option beside it is not written. The same in a library.
+2. Display unit: `Board.DisplayUnit` reads the other way round from the
+   TUnit names. Written 0 the status bar showed mm, written 1 it showed
+   mil, on a board and in a library, so the unit is written by its raw
+   number. mm, mil and toggle each read back, and the status bar showed
+   the unit asked.
+3. Fill and region mask: the modes, then the values (from the rule a
+   value switched the mode to manual; a value beside another mode for its
+   mask and a non-number were refused), no fault from the value setters.
+   A manual paste written with the paste tick off read back manual but
+   Altium saved it as no paste mask (the saved mask record said None and
+   a reopen read mode 0); with the tick turned on the saved record said
+   Manual, -2 mil, and a save, close and reopen read every mode and value
+   back, the paste included. The tick written off reads off; a manual
+   paste mode turns it on again.
+4. In a library, `lib_set_footprint_mask`: modes, values, `kind=fill`
+   alone, a contradiction refused with nothing written, and another
+   footprint by `footprint_name`; every field kept over save and reopen.
+5. `IsFreePrimitive`: true on a placed fill and a free track, false on a
+   part's pad; a write is reported failed.
+6. Picks, on a board and in a library: a click on a point comes back with
+   x, y and the origin; Esc comes back cancelled. A click on a pad with
+   every kind allowed answered the pad once and its part once (a click
+   inside a placed part can answer the part); with kinds pad it answered
+   the pad, with kinds track no pad. `object_at` found the pad at its
+   centre and nothing far outside the board. Each returned filter found
+   the object again. Nothing was modified.
+7. Layer facts: the signal layer count equals the layout model's, the
+   electrical layers come in stack order, used mechanical layers past 16
+   are listed; `String2Layer` takes the long names (Top Layer, Mechanical
+   Layer 2) and answers 0 for TopLayer or an unknown word.
+8. The command launcher ran `PCB:Zoom Action=Redraw` in the copy's view;
+   no command and the scripting system's own commands are refused.
+9. Physical designators on a flat project: 85 components, the full
+   physical designator equal to the physical one, the designator filter
+   and not_found right, pin nets equal to the connectivity read, 0.39 s.
+
+Not run: a multi-channel project for the physical designators, AD 25.
+
+## 98. A via's IPC-4761 type, named and written
+
+New Altium identifier: `ViaStructureType`, written on a board via and on a
+footprint via (`ViaStructureSet`, `Utils.pas`) and read back through the
+members `pcb_via_structures` already used (`ViaStructure`,
+`StructureType`). The number is the via's place in Altium's Via Features
+list (0 None ... 12 Type7), measured against vias set by hand in the
+Properties panel. Writers: `lib_set_via_properties` and
+`lib_add_footprint_vias` (`structure_type`), rows `pcb/via` and
+`pcblib/via`. Readers add `structure` and `structure_label`; a via with no
+type reads 0, not -1 (#511).
+
+Verified live on AD 26.12.2.9, on scratch copies of a board and a library,
+closed without saving afterwards:
+
+1. A board via written 5 and another 9 with tenting in the same row:
+   both read back, no other via changed, the first via's tenting and mask
+   source unchanged. 13 refused by rows.py; sent raw, the field was not
+   written. Kept after save, close and reopen; `none` set it back to 0.
+2. Thirteen footprint vias made with 0 to 12 and one Type7 with tenting
+   off: all typed, each read back with its name, tenting kept off;
+   `type8` refused that via. `lib_set_via_properties` by name: 3 to 11;
+   `type8` refused. Kept after save, close and reopen.
+3. The type does not tent a via or change its mask: Type1a vias on a
+   rule mask still read tenting off.
+
+Not tried on AD 25.
+
 ## Still open, and not blocking
 
 * **Redo doubles a placed schematic object.** Measured 2026-10-30 on a
@@ -4777,3 +4921,43 @@ this export call did not save it, not that a later save-all cannot do so.
 These checks compare native readback, not rendered 3D output or byte-for-byte
 STEP payload identity. Other Altium versions and unsaved source libraries need
 separate native coverage. Existing destinations are intentionally never replaced.
+
+## 99. Version checks, names of directives, copy, restart project
+
+No new Altium identifier. `DM_ExistingViolationCount` is asked from AD 26
+(AD 25.7 lacks it), `ViaStructureType` is written from AD 26, and
+`ViaStructure` is read from AD 25. `IsMirrored` is asked only of the types
+in `sch_members.py`. Ran live on AD 26.12 on scratch documents:
+
+1. `obj_query` of `IsMirrored` on a wire answers unreadable and the loop
+   goes on; on a part, label, net label, power port, cross-sheet connector,
+   parameter and designator it reads false.
+2. A parameter set and a probe are found by `Name=` and renamed.
+3. `obj_copy` of a parameter set changes the Windows clipboard.
+4. A restart names the script project the last ping reported.
+
+Not run: AD 25.7, a script project opened from an unregistered folder.
+
+## 100. Multi-board designs
+
+New identifiers: `DM_PartUniqueId` and `DM_LogicalPartDesignator` on a
+net's pins in a multi-board schematic, and the process
+`MultiBoardAssembly:ExportPart`. Ran live on AD 26.12 on a scratch copy of
+Altium's Mini PC example (three board projects, two memory modules built
+from one of them):
+
+1. `proj_multiboard_connections` names 4 modules with their boards and
+   572 connections, each pin with the net it carries on its board.
+2. `proj_multiboard_audit` reports no errors on the example. With the
+   WiFi board's 3V3 power ports changed to GND it reports power_to_ground
+   at J13.2, J13.52, P1.2 and P1.52, and nothing else; closed unsaved, the
+   audit is clean again.
+3. `proj_export_multiboard_step` writes the assembly to STEP (95 MB, 222 s)
+   and Parasolid (67 MB, 204 s) with no dialog, and refuses an existing
+   file without `overwrite`.
+4. `proj_close` of a board of the design reports the multi-board project
+   and the other boards under `closed_with` and succeeds; closing the
+   multi-board project lists its three boards there.
+
+Not run: AD 25, a design whose boards are not open, a harness or cable
+between modules.

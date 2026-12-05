@@ -582,7 +582,9 @@ def register_project_tools(mcp):
 
         Altium closes the FOCUSED project, so this focuses the named one
         first and refuses if it cannot; if any other project closes, it
-        stops and reports it as ``closed_instead``. Without saving, it
+        stops and reports it as ``closed_instead``. Altium closes the boards
+        of a multi-board project with it, and the multi-board project that
+        lists a board with that board: those are ``closed_with``, expected. Without saving, it
         clears each member's modified flag so no save prompt appears; if
         one appears anyway it answers "Save None" then "OK", but only
         when every listed document belongs to this project. A prompt
@@ -599,7 +601,7 @@ def register_project_tools(mcp):
 
         Returns:
             ``success``, ``closed`` (checked by looking again),
-            ``project_path``; ``prompts_answered`` and ``discarded`` when a
+            ``project_path``, ``closed_with``; ``prompts_answered`` and ``discarded`` when a
             prompt was answered, ``prompt`` and ``reason`` when one was
             left; otherwise ``discarded`` (members closed unsaved, not
             proof of edits) and ``attempts``.
@@ -883,11 +885,15 @@ def register_project_tools(mcp):
         """Add an existing document to a project.
 
         Args:
-            document_path: Full path to the document to add
+            document_path: Full absolute path to the document to add. An
+                empty or relative path is refused before anything changes.
             project_path: Optional project path. If None, uses active project.
 
         Returns:
-            Dictionary confirming the operation
+            added (true when the project now lists the file), already_listed
+            (true when it listed it before: nothing added), project_saved.
+            NOT_ADDED when the project does not list the file afterwards;
+            the project is then not saved.
         """
         bridge = get_bridge()
         params = {"document_path": document_path}
@@ -1090,7 +1096,8 @@ def register_project_tools(mcp):
                 one character (SD*), case ignored. Empty = all.
             project_path: Optional project path. If None, uses active.
             limit: Max pin records (default 500); 0 lists every pin.
-            force_recompile: Save dirty docs and recompile from scratch
+            force_recompile: Save this project's edited sheets (nothing
+                else) and recompile from scratch
                 (5-10 s more), for a netlist that is surely fresh, e.g.
                 after the user edited sheets. ``proj_get_compile_freshness``
                 tells whether any doc is dirty.
@@ -4092,6 +4099,54 @@ def register_project_tools(mcp):
         return out
 
     @mcp.tool()
+    async def proj_get_physical_designators(
+        project_path: Optional[str] = None,
+        designators: Optional[list[str]] = None,
+        pins: bool = False,
+    ) -> dict[str, Any]:
+        """List each compiled component's designators on every sheet instance.
+
+        A compile makes one physical document per sheet, and one per
+        channel of a repeated sheet. Each entry in ``documents`` gives
+        the ``instance``, ``instance_path``, ``channel_index``,
+        ``channel_prefix`` and ``sheet`` file, and its ``components``:
+        ``physical``, ``full_physical``, ``logical``, ``full_logical``,
+        ``calculated`` and ``unique_id``. A part of a repeated sheet is
+        listed once per channel; a multi-part part on each sheet holding
+        one of its parts.
+
+        Args:
+            project_path: The .PrjPcb. Default: the focused project.
+            designators: Only the components answering to one of these by
+                any of their four designators, case ignored; a document
+                with none is left out, and ``not_found`` names the ones
+                nothing answered to. Default: every component.
+            pins: Also list each component's pins on that copy: ``pin``,
+                ``name``, ``full_name`` and the ``net`` the pin joins
+                across the project. A multi-part part's pins answer a net
+                only for the part on that sheet ("?" for the rest). Large
+                on a big project: name the designators.
+
+        Returns:
+            ``project``, ``physical_documents`` (false: the project had
+            none and its sheets were read instead), ``document_count``,
+            ``component_count``, ``read_errors``, ``not_found`` and
+            ``documents``.
+        """
+        cleaned = [str(d).strip() for d in (designators or []) if str(d).strip()]
+        if any("~~" in d for d in cleaned):
+            return {"ok": False, "reason": "a designator cannot contain '~~'"}
+        params: dict[str, Any] = {}
+        if project_path:
+            params["project_path"] = project_path
+        if cleaned:
+            params["designators"] = "~~".join(cleaned)
+        if pins:
+            params["pins"] = "true"
+        return await get_bridge().send_command_async(
+            "project.get_physical_designators", params, timeout=180.0)
+
+    @mcp.tool()
     async def proj_component_models(project_path: str = "", designator: str = "",
                                     limit: int = 300) -> dict[str, Any]:
         """Show where each part's models resolve, as Altium finds them.
@@ -4594,9 +4649,9 @@ def register_project_tools(mcp):
         Args:
             designator: Component designator (e.g., "U1", "R8")
             project_path: Optional project path. If None, uses active.
-            force_recompile: SaveAll + invalidate cache + recompile
-                before reading. Use when you need a guaranteed-fresh
-                netlist.
+            force_recompile: Save this project's edited sheets,
+                invalidate the cache and recompile before reading. Use
+                when you need a guaranteed-fresh netlist.
             pins: Only these pins, by number or name; ``pins_left_out``
                 counts the rest.
             connected_only: Leave out pins on no net ("" or "?").
@@ -4673,9 +4728,9 @@ def register_project_tools(mcp):
         Args:
             designators: List of component designators.
             project_path: Optional project path.
-            force_recompile: SaveAll + invalidate cache + recompile
-                before reading. Use when you need a guaranteed-fresh
-                netlist.
+            force_recompile: Save this project's edited sheets,
+                invalidate the cache and recompile before reading. Use
+                when you need a guaranteed-fresh netlist.
             pins: Only these pins (number or name) of each component;
                 ``pins_left_out`` counts the rest.
             connected_only: Leave out pins on no net ("" or "?").
@@ -4804,19 +4859,27 @@ def register_project_tools(mcp):
         return out
 
     @mcp.tool()
-    async def proj_force_recompile() -> dict[str, Any]:
-        """Flush all dirty docs, invalidate the compile cache, and recompile.
+    async def proj_force_recompile(project_path: str = "") -> dict[str, Any]:
+        """Save one project's edited sheets, drop the compile cache, recompile.
 
-        For a netlist that is surely fresh. The compile ticks before and
+        For a netlist that is surely fresh. Only that project's schematic
+        sheets and harness files that are modified or were edited are
+        saved; its board, libraries and project file, other projects and
+        free documents are not written. The compile ticks before and
         after show the recompile happened.
+
+        Args:
+            project_path: The open project (full .PrjPcb path); empty means
+                the focused project.
 
         Returns:
             Dict with recompiled, prev_compile_tick, new_compile_tick,
-            project path.
+            sheets_saved and project path.
         """
         bridge = get_bridge()
+        params = {"project_path": project_path} if project_path else {}
         return await bridge.send_command_async(
-            "project.force_recompile", {}, timeout=120.0
+            "project.force_recompile", params, timeout=120.0
         )
 
     @mcp.tool()

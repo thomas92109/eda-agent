@@ -486,6 +486,7 @@ _SCH_EDITOR_OPTIONS = {
     "confirm_selection_memory_clear": "ConfirmSelectionMemoryClear",
     "allow_device_sheet_editing": "AllowDeviceSheetEditing",
     "watermark_device_sheets": "WatermarkDeviceSheet",
+    "dot_grid": "VisibleGridStyle",
     "cutter_grid_multiple": "CutterGridSizeMultiple",
     "cutter_fixed_length": "CutterFixedLength",
     "physical_view_dim_level": "PhysicalViewDimLevel",
@@ -706,6 +707,49 @@ def template_guid(value: Any) -> Optional[str]:
     if len(text) >= 2 and text[0] == "{" and text[-1] == "}":
         text = text[1:-1]
     return text if _TEMPLATE_GUID.fullmatch(text) else None
+
+
+_READONLY_PCB_PROPS = frozenset({
+    "Poured", "PourIndex", "ObjectId", "Descriptor", "DetailString",
+    "DRCError", "UniqueID", "UniqueId", "IsElectricalPrim", "InComponent",
+    "Component", "InPolygon", "IsRedundant", "TopShapeName",
+    "IsTestpoint_Top", "IsTestpoint_Bottom",
+    "IsAssyTestpoint_Top", "IsAssyTestpoint_Bottom",
+    "BoundsLeft", "BoundsBottom", "BoundsRight", "BoundsTop", "Identifier",
+})
+
+_PCB_OBJECT_TYPES = frozenset({
+    "etrackobject", "track", "epadobject", "pad", "eviaobject", "via",
+    "earcobject", "arc", "efillobject", "fill", "epolyobject", "poly",
+    "polygon", "eregionobject", "region", "etextobject", "pcbtext",
+    "ecomponentobject", "component", "ecomponentbodyobject", "componentbody",
+    "edimensionobject", "dimension", "eroomobject", "room",
+})
+
+
+def _readonly_pcb_modify(object_type: str, assignments: str) -> str:
+    """Refuse known read-only PCB properties before any batch item mutates."""
+    if object_type.strip().lower() not in _PCB_OBJECT_TYPES:
+        return ""
+    for a in assignments.split("|"):
+        prop = a.partition("=")[0].strip()
+        if prop in _READONLY_PCB_PROPS:
+            if prop == "Poured":
+                return "Poured is read-only on polygons; use pcb_repour_polygons instead"
+            return f"{prop} is read-only on PCB objects and cannot be modified"
+    return ""
+
+
+def _modify_preflight_failure(operations: list, index: int, reason: str) -> dict:
+    return {"success": False, "ok": False, "error": "UNSUPPORTED_PROPERTY",
+            "reason": reason, "stage": "preflight", "partial": False,
+            "rollback_performed": False, "operations_processed": 0,
+            "operations_failed": 1, "operations_skipped": len(operations) - 1,
+            "total_matched": 0,
+            "results": [{"index": i, "status": "failed" if i == index else "skipped",
+                         "committed": False, "matched": 0,
+                         "note": reason if i == index else "batch_preflight_failed"}
+                        for i in range(len(operations))]}
 
 
 def register_generic_tools(mcp):
@@ -978,9 +1022,9 @@ def register_generic_tools(mcp):
                 JumpersVisible, ChannelOffset and GroupNum; on a board
                 pad JumperID, SwapID_Pad, SwapID_Part, SwappedPadName and
                 OwnerPart_ID; on pads and vias PasteMaskExpansionMode and
-                SolderMaskExpansionMode (Altium's numbers: from the rule or
-                manual), PasteMaskUsePercent, PasteMaskPercent and
-                PasteMaskEnabled; on any board object DetailString,
+                SolderMaskExpansionMode (Altium's numbers: rule or manual;
+                fills and regions too), PasteMaskUsePercent, PasteMaskPercent
+                and PasteMaskEnabled; on any board object DetailString,
                 DRCError, UniqueID and IsElectricalPrim (reads); on any
                 schematic object DescriptionString, IdentifierString and
                 ErrorString (reads); on tracks, arcs and vias IsPreRoute
@@ -1068,6 +1112,9 @@ def register_generic_tools(mcp):
         if not object_type or not set:
             return {"ok": False, "reason":
                     "obj_modify needs object_type and set, or items"}
+        unsupported = _readonly_pcb_modify(object_type, set)
+        if unsupported:
+            return _modify_preflight_failure([{}], 0, unsupported)
         bad = filter_problem(filter)
         if bad:
             return bad_filter(bad, matched=0)
@@ -1616,7 +1663,11 @@ def register_generic_tools(mcp):
         it) or by the ``unique_id`` of any of its parts (obj_query
         ``UniqueId``), and gives ``to``. A part is its sub-parts on one
         sheet with one designator and library reference, so a multi-part
-        part is renamed whole. Every sheet is loaded and every part read
+        part is renamed whole. A designator still holding ``?`` ties
+        nothing together: each such symbol is a part of its own, named by
+        its ``unique_id``, and sub-parts given one ``to`` together (one
+        sheet and symbol, no part number twice) become one part. Every
+        symbol is written by its own UniqueId. Every sheet is loaded and every part read
         first: a name the batch hands out that another part keeps, a part
         named twice, or one not found refuses the whole batch with nothing
         written. The parts then go through unique temporary names before
@@ -1632,7 +1683,8 @@ def register_generic_tools(mcp):
             dry_run: Check and plan only.
 
         Returns:
-            ``ok``, ``changes`` (``sheet``, ``from``, ``to``, ``parts``),
+            ``ok``, ``changes`` (``sheet``, ``from``, ``to``, ``parts``,
+            ``unique_ids``, ``part_ids``),
             ``sheets``, ``components``, ``duplicates_left`` (designators
             parts the batch does not touch still share, as on copied sheets
             not annotated yet); when written, ``verified`` and per step
@@ -1689,11 +1741,20 @@ def register_generic_tools(mcp):
                 doc = str(row.get("_doc") or "")
                 name = str(row.get("Designator") or "").strip()
                 lib = str(row.get("LibReference") or "")
-                part = parts.setdefault((doc.upper(), name.upper(), lib.upper()), {
+                uid = str(row.get("UniqueId") or "").upper()
+                # A designator that still holds "?" is not annotated: it ties
+                # no symbols together, so each such symbol is a part of its
+                # own (two "U?" sub-parts may be of two different chips).
+                shown = name.upper() + ("#" + uid if "?" in name else "")
+                part = parts.setdefault((doc.upper(), shown, lib.upper()), {
                     "doc": doc, "name": name, "lib": lib, "uids": [], "part_ids": []})
-                part["uids"].append(str(row.get("UniqueId") or "").upper())
+                part["uids"].append(uid)
                 part["part_ids"].append(str(row.get("CurrentPartID") or ""))
             return parts
+
+        def key_for(doc: str, name: str, lib: str, uids: list[str]) -> Key:
+            return (doc.upper(), name.upper() + ("#" + uids[0] if "?" in name else ""),
+                    lib.upper())
 
         try:
             parts = await read()
@@ -1714,9 +1775,12 @@ def register_generic_tools(mcp):
                                                              sheet_of(k).upper()))]
                 label = des + (f" on {sheet}" if sheet else "")
             if len(found) != 1:
+                how = ("name each by its unique_id" if "?" in des
+                       else "add its sheet")
                 return {"ok": False, "reason": (f"{label} names {len(found)} parts; "
-                        "add its sheet") if found else f"no part is {label}",
-                        "sheets": sorted(sheet_of(k) for k in found)}
+                        + how) if found else f"no part is {label}",
+                        "sheets": sorted(sheet_of(k) for k in found),
+                        "unique_ids": sorted(u for k in found for u in parts[k]["uids"])}
             key = found[0]
             ids = parts[key]["part_ids"]
             if len(set(ids)) != len(ids):
@@ -1732,19 +1796,32 @@ def register_generic_tools(mcp):
             owners_after.setdefault(name.upper(), []).append(key)
         # A name the batch hands out must end on one part. Duplicates it does
         # not touch (copied sheets not yet annotated) are reported, not refused.
+        def one_package(holders: list[Key]) -> bool:
+            """Sub-parts that end with one name, at least one of them given
+            it by the batch, on one sheet, of one symbol and with no part
+            number twice: one chip (a sub-part joining an annotated one
+            included)."""
+            ids = [i for k in holders for i in parts[k]["part_ids"]]
+            return (any(k in wanted for k in holders)
+                    and len({(k[0], k[2]) for k in holders}) == 1
+                    and len(set(ids)) == len(ids))
+
         for key, to in wanted.items():
             holders = owners_after[to.upper()]
-            if len(holders) > 1:
+            if len(holders) > 1 and not one_package(holders):
                 return {"ok": False, "reason": f"{to} would name {len(holders)} parts",
                         "designator": to,
                         "on": sorted(f"{parts[k]['name']} on {sheet_of(k)}" for k in holders)}
-        duplicates = sorted(n for n, keys in owners_after.items() if len(keys) > 1)
+        duplicates = sorted(n for n, keys in owners_after.items()
+                            if len(keys) > 1 and not one_package(keys))
 
         changed = [k for k, to in wanted.items() if to != parts[k]["name"]]
         plan = {"ok": True, "dry_run": dry_run, "sheets": total,
                 "components": len(parts), "duplicates_left": duplicates,
                 "changes": [{"sheet": sheet_of(k), "from": parts[k]["name"],
-                             "to": wanted[k], "parts": len(parts[k]["uids"])}
+                             "to": wanted[k], "parts": len(parts[k]["uids"]),
+                             "unique_ids": parts[k]["uids"],
+                             "part_ids": parts[k]["part_ids"]}
                             for k in changed]}
         if dry_run or not changed:
             return plan
@@ -1759,11 +1836,16 @@ def register_generic_tools(mcp):
             temporary[key] = name
 
         async def step(old: dict[Key, str], new: dict[Key, str]) -> dict[str, Any]:
-            """Rename each changed part from old to new, then read back."""
+            """Rename each changed part from old to new, then read back.
+
+            Each symbol is written by its own UniqueId on its sheet, so a
+            rename reaches exactly the symbols of the part it was asked
+            for, never another part that shares its name and symbol."""
             ops = "~~".join(
                 f"scope=doc:{parts[k]['doc']};object_type=eSchComponent;"
-                f"filter=Designator={old[k]}|LibReference={parts[k]['lib']};set=Designator={new[k]}"
-                for k in changed)
+                f"filter=UniqueId={uid}|Designator={old[k]}|LibReference={parts[k]['lib']};"
+                f"set=Designator={new[k]}"
+                for k in changed for uid in dict.fromkeys(parts[k]["uids"]))
             reply: Any = None
             try:
                 reply = await bridge.send_command_async(
@@ -1771,18 +1853,21 @@ def register_generic_tools(mcp):
             except Exception as exc:  # the write may have landed; the read says
                 reply = {"error": str(exc)}
             after = await read()
-            now: dict[str, list[str]] = {}
-            good = True
+            expected: dict[Key, list[str]] = {}
             for key, p in parts.items():
                 want = new[key] if key in new else p["name"]
-                got = after.get((key[0], want.upper(), key[2]))
-                if got is None or sorted(got["uids"]) != sorted(p["uids"]):
-                    good = False
+                expected.setdefault(key_for(p["doc"], want, p["lib"], p["uids"]),
+                                    []).extend(p["uids"])
+            good = len(after) == len(expected) and all(
+                k in after and sorted(after[k]["uids"]) == sorted(uids)
+                for k, uids in expected.items())
+            now: dict[str, list[str]] = {}
+            for key, p in parts.items():
                 if key in new:
-                    now[f"{p['name']} on {sheet_of(key)}"] = sorted(
+                    label = p["name"] + (f" ({p['uids'][0]})" if "?" in p["name"] else "")
+                    now[f"{label} on {sheet_of(key)}"] = sorted(
                         q["name"] for q in after.values() if set(q["uids"]) & set(p["uids"]))
-            return {"verified": good and len(after) == len(parts), "now": now,
-                    "reply": reply}
+            return {"verified": good, "now": now, "reply": reply}
 
         original = {k: parts[k]["name"] for k in changed}
         try:
@@ -1875,6 +1960,9 @@ def register_generic_tools(mcp):
                 return {"ok": False, "reason":
                         f"operations[{i}] needs object_type and set; "
                         "nothing was sent", "operations_processed": 0}
+            unsupported = _readonly_pcb_modify(obj_type, set_str)
+            if unsupported:
+                return _modify_preflight_failure(operations, i, unsupported)
             bad = filter_problem(filt)
             if bad:
                 return bad_filter(bad, operations_processed=0)
@@ -1900,6 +1988,7 @@ def register_generic_tools(mcp):
     async def obj_run_process(
         process_name: str,
         parameters: str = "",
+        launcher: bool = False,
     ) -> dict[str, Any]:
         """Run an Altium process command via the generic primitive layer.
 
@@ -1914,6 +2003,10 @@ def register_generic_tools(mcp):
                 (AUTOROUTER_NOT_ALLOWED) unless the user has set "Altium
                 autorouter" to Allowed on the Config tab: route with
                 pcb_route_brief and pcb_route_round.
+            launcher: True sends it through Altium's command launcher
+                instead, with the view in front as its context and the
+                parameters as one text (the reply names that view's
+                document). The same refusals apply.
 
         Returns:
             Dictionary with execution result. Success means the process
@@ -1930,13 +2023,19 @@ def register_generic_tools(mcp):
                     "reason": refusal, "process": process_name}
 
         bridge = get_bridge()
-        result = await bridge.send_command_async(
-            "generic.run_process",
-            {
-                "process": process_name,
-                "params": parameters,
-            },
-        )
+        if launcher:
+            result = await bridge.send_command_async(
+                "generic.launch_command",
+                {"command": process_name, "parameters": parameters},
+            )
+        else:
+            result = await bridge.send_command_async(
+                "generic.run_process",
+                {
+                    "process": process_name,
+                    "params": parameters,
+                },
+            )
         if isinstance(result, dict):
             out = {"success": True, **result}
         elif result:
@@ -2750,7 +2849,8 @@ def register_generic_tools(mcp):
         """Read, or set, the active sheet's reference zones and where they
         are counted from, margin, border style, template graphics, title
         block, border, sheet and border colours and document font. Call
-        with nothing to read.
+        with nothing to read. With a schematic library in front only
+        sheet_color and border_color apply.
 
         On a standard sheet size the zones and margin follow the size, so
         zones_x, zones_y and margin_width do not take; the custom_* ones
@@ -3437,7 +3537,10 @@ def register_generic_tools(mcp):
             filter: Pipe-separated property=value conditions (AND logic)
 
         Returns:
-            Dictionary with count of copied objects
+            ``copied`` and ``selected`` (the objects that matched and were
+            selected) and ``process`` (the Altium command run on them, empty
+            when nothing matched). Altium does not report what the command
+            put on the clipboard.
         """
         bridge = get_bridge()
         result = await bridge.send_command_async(
@@ -3697,6 +3800,7 @@ def register_generic_tools(mcp):
         cutter_grid_multiple: Optional[int] = None,
         cutter_fixed_length: Optional[int] = None,
         physical_view_dim_level: Optional[int] = None,
+        dot_grid: Optional[bool] = None,
     ) -> dict[str, Any]:
         """Read, or set, the schematic editor's preferences.
 
@@ -3705,25 +3809,20 @@ def register_generic_tools(mcp):
 
         Args:
             snap_to_electrical_grid: Pull wire ends onto pins and wires.
-            electrical_grid_distance: How far they are pulled (Altium's
-                number).
+            electrical_grid_distance: How far they are pulled (Altium's number).
             drag_orthogonal: Wires stay at right angles when dragging.
             components_cut_wires: A part dropped on a wire cuts it.
             optimize_wires: Join and trim overlapping wires.
-            single_slash_negation: One leading backslash bars the
-                whole name.
+            single_slash_negation: One leading backslash bars the whole name.
             convert_special_strings: Show special strings as values.
             mark_manual_parameters: Mark parameters moved by hand.
             show_pin_direction: Draw each pin's direction arrow.
             auto_zoom: Zoom to a part found by a cross-probe.
             click_clears_selection: A click on empty space clears it.
-            double_click_runs_inspector: Double-click opens the
-                Inspector.
+            double_click_runs_inspector: Double-click opens the Inspector.
             undo_levels: How many steps undo keeps.
-            pin_name_margin: Gap between the body edge and a pin name,
-                in mils.
-            pin_number_margin: Gap from the body edge to a pin number,
-                in mils.
+            pin_name_margin: Gap from the body edge to a pin name, in mils.
+            pin_number_margin: Gap from the body edge to a pin number, in mils.
             multi_part_naming: How multi-part designators are written
                 (Altium's number: U1A, U1:1 ...).
             increment_primary: The step for repeated placement, e.g. "1".
@@ -3735,8 +3834,7 @@ def register_generic_tools(mcp):
                 expand_sheet_number / expand_document_number: In a
                 multi-channel design, show these as they are on each
                 channel rather than as drawn.
-            watermark_read_only_sheets: Mark sheets that cannot be
-                edited.
+            watermark_read_only_sheets: Mark sheets that cannot be edited.
             always_drag: Moving a part drags its wires along.
             use_printer_fonts: Draw text with the printer's fonts.
             default_template: The template file new sheets start from.
@@ -3752,6 +3850,7 @@ def register_generic_tools(mcp):
             cutter_fixed_length: The wire cutter's fixed length, in mils.
             physical_view_dim_level: How far the physical view dims what
                 is not in focus (Altium's number).
+            dot_grid: Draw the visible grid as dots, not lines.
 
         Returns:
             ``options`` (each option by these names), ``changed``,
@@ -3796,6 +3895,7 @@ def register_generic_tools(mcp):
             "cutter_grid_multiple": cutter_grid_multiple,
             "cutter_fixed_length": cutter_fixed_length,
             "physical_view_dim_level": physical_view_dim_level,
+            "dot_grid": dot_grid,
         }
         for key, value in values.items():
             if isinstance(value, int) and not isinstance(value, bool) and value < 0:
