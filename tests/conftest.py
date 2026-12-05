@@ -80,6 +80,11 @@ def install_bridge_fake(monkeypatch, tmp_path, fake):
       several tools write output from the PYTHON side using whatever the
       bridge returned, which is how one incident overwrote real files
       with a perfectly faked bridge.
+    * ``EDA_AGENT_EXPORT_DIR`` is redirected at a temp directory too.
+      Exports such as the netlist and the stackup CSV go to the export
+      folder, not the workspace, and the purchasing preferences file is
+      created there; without this a sweep leaves test files in the
+      user's real export folder.
 
     Returns the temp workspace path, so callers can assert against it.
     """
@@ -88,9 +93,11 @@ def install_bridge_fake(monkeypatch, tmp_path, fake):
 
     from eda_agent import config as config_module
     from eda_agent.bridge import altium_bridge as ab
+    from eda_agent.export.destination import EXPORT_DIR_ENV
 
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
+    monkeypatch.setenv(EXPORT_DIR_ENV, str(tmp_path / "exports"))
     real_get_config = config_module.get_config
 
     def sandboxed_config():

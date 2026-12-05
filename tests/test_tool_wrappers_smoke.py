@@ -156,6 +156,19 @@ def test_the_workspace_sandbox_actually_redirects(isolated_bridge, tmp_path):
     assert resolved.is_dir()
 
 
+def test_the_export_folder_sandbox_actually_redirects(isolated_bridge, tmp_path):
+    """The third escape route: exports and the purchasing preferences go
+    to the export folder, not the workspace. The smoke run below left a
+    netlist and a stackup CSV in the user's real export folder before the
+    shared helper redirected it."""
+    from eda_agent.export.destination import export_dir
+
+    resolved = export_dir()
+    assert resolved == tmp_path / "exports", (
+        f"the export folder resolved to {resolved}, not the sandbox. "
+        f"Exports would land in the user's real export folder.")
+
+
 #: Faults that mean the WRAPPER is broken, as opposed to the call being
 #: refused for a reason. A tool that reports a missing argument is
 #: behaving correctly. A tool that raises on an unbound name is not.
